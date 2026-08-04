@@ -447,7 +447,7 @@ torch::Tensor fuse_moe_blockwise_entry(
     const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
     const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
     const torch::Tensor &topk_scale, std::optional<torch::Tensor> shared_output, int64_t rank_ep,
-    int64_t num_expert_total, std::optional<torch::Tensor> output) {
+    int64_t num_expert_total, std::optional<torch::Tensor> output, double activation_clamp) {
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 
   TORCH_CHECK(x.dtype() == torch::kFloat8_e4m3fn &&
@@ -630,7 +630,8 @@ torch::Tensor fuse_moe_blockwise_entry(
       cu_num_tokens_per_group_ptr, tiles_ptr, cu_tiles_ptr, shared_output_ptr, gateup_task_map_ptr,
       down_task_map_ptr, num_gateup_waves, num_down_waves, num_tokens, num_padded_tokens,
       hidden_size, intermediate_size, num_topk, num_expert_total, num_experts,
-      gate_up_weight_scale_lastdim_pad4, down_weight_scale_lastdim_pad4, rank_ep, stream);
+      gate_up_weight_scale_lastdim_pad4, down_weight_scale_lastdim_pad4, rank_ep,
+      static_cast<float>(activation_clamp), stream);
   if (output.has_value()) {
     return output.value();
   } else {
@@ -672,13 +673,13 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "gate_up_weight_scale, "
       "Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? "
       "shared_output, "
-      "int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)");
+      "int rank_ep, int num_expert_total, Tensor ? output=None, float activation_clamp=0.) -> (Tensor)");
   m.impl("fuse_moe_blockwise", torch::kCUDA, &hpc::fuse_moe::fuse_moe_blockwise_entry);
 
   m.def(
       "fuse_moe_blockwise_fp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor "
       "gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, "
-      "Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? "
-      "output) -> (Tensor)");
+      "Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, "
+      "Tensor ? output=None, float activation_clamp=0.) -> (Tensor)");
   m.impl("fuse_moe_blockwise_fp8", torch::kCUDA, &hpc::fuse_moe::fuse_moe_blockwise_entry);
 }

@@ -16,6 +16,14 @@ namespace hpc {
 namespace activation {
 namespace kernels {
 
+__device__ __forceinline__ float maybe_clamp_gate(float value, float limit) {
+  return limit > 0.0f ? fminf(value, limit) : value;
+}
+
+__device__ __forceinline__ float maybe_clamp_up(float value, float limit) {
+  return limit > 0.0f ? fminf(fmaxf(value, -limit), limit) : value;
+}
+
 template <bool kUseBFloat16PrecisionMultiply = true, bool kUsePDL = false>
 __global__ void act_mul_and_quant_kernel(__nv_fp8_e4m3 *out_ptr, const __nv_bfloat16 *gate_up_ptr,
                                          const float *scale_ptr, const int *valid_row_range,
@@ -139,7 +147,7 @@ template <bool kUsePDL = false>
 __global__ void act_mul_and_blockwise_quant_kernel(const __nv_bfloat16 *gate_up_output_ptr,
                                                    __nv_fp8_e4m3 *output_ptr,
                                                    float *output_scale_ptr, const int num_row,
-                                                   const int num_col,
+                                                   const int num_col, const float activation_clamp,
                                                    cutlass::FastDivmod block1D22D) {
   int iblockx;
   int iblocky;
@@ -167,7 +175,9 @@ __global__ void act_mul_and_blockwise_quant_kernel(const __nv_bfloat16 *gate_up_
     vec_t<float, 8> out;
 #pragma unroll
     for (int i = 0; i < size(out); ++i) {
-      out[i] = silu(gate[i]) * up[i];
+      const float g = maybe_clamp_gate(gate[i], activation_clamp);
+      const float u = maybe_clamp_up(up[i], activation_clamp);
+      out[i] = silu(g) * u;
     }
 
     float thread_max = 0.f;
@@ -284,7 +294,7 @@ __global__ void act_mul_and_blockwise_quant_fusemoe_kernel(
     const __nv_bfloat16 *gate_up_output_ptr, __nv_fp8_e4m3 *output_ptr, float *output_scale_ptr,
     const int *cu_num_tokens_per_group_ptr, const int *cu_tiles_ptr, const int num_row,
     const int num_row_padded_size, const int num_col, const int num_group, const int ktile_m,
-    cutlass::FastDivmod block1D22D) {
+    const float activation_clamp, cutlass::FastDivmod block1D22D) {
   int iblockx;
   int iblocky;
 
@@ -316,7 +326,9 @@ __global__ void act_mul_and_blockwise_quant_fusemoe_kernel(
     vec_t<float, 8> out;
 #pragma unroll
     for (int i = 0; i < size(out); ++i) {
-      out[i] = silu(gate[i]) * up[i];
+      const float g = maybe_clamp_gate(gate[i], activation_clamp);
+      const float u = maybe_clamp_up(up[i], activation_clamp);
+      out[i] = silu(g) * u;
     }
 
     float thread_max = 0.f;
@@ -648,7 +660,7 @@ void masked_act_mul_and_quant_async(__nv_fp8_e4m3 *output_ptr, const __nv_bfloat
 
 void act_mul_and_blockwise_quant_async(void *output_ptr, void *output_scale_ptr,
                                        const void *input_ptr, const int num_row, const int num_col,
-                                       bool use_pdl, cudaStream_t stream) {
+                                       bool use_pdl, float activation_clamp, cudaStream_t stream) {
   using Tin = __nv_bfloat16;
   using Tout = __nv_fp8_e4m3;
   int intermediate_size = num_col / 2;
@@ -678,12 +690,13 @@ void act_mul_and_blockwise_quant_async(void *output_ptr, void *output_scale_ptr,
     auto kernel = kernels::act_mul_and_blockwise_quant_kernel<kUsePDL>;
 
     cudaLaunchKernelEx(&config, kernel, (Tin *)input_ptr, (Tout *)output_ptr,
-                       (float *)output_scale_ptr, num_row, intermediate_size, block1D22D);
+                       (float *)output_scale_ptr, num_row, intermediate_size, activation_clamp,
+                       block1D22D);
   } else {
     constexpr bool kUsePDL = false;
     kernels::act_mul_and_blockwise_quant_kernel<kUsePDL><<<grid, block, 0, stream>>>(
         (Tin *)input_ptr, (Tout *)output_ptr, (float *)output_scale_ptr, num_row, intermediate_size,
-        block1D22D);
+        activation_clamp, block1D22D);
   }
 }
 
@@ -693,7 +706,7 @@ void act_mul_and_blockwise_quant_async(void *output_ptr, void *output_scale_ptr,
                                        const void *cu_tiles_ptr, const int num_row,
                                        const int num_row_padded_size, const int num_col,
                                        const int num_group, const int num_tokens_per_group_avg,
-                                       bool use_pdl, cudaStream_t stream) {
+                                       bool use_pdl, float activation_clamp, cudaStream_t stream) {
   using Tin = __nv_bfloat16;
   using Tout = __nv_fp8_e4m3;
   int intermediate_size = num_col / 2;
@@ -745,13 +758,13 @@ void act_mul_and_blockwise_quant_async(void *output_ptr, void *output_scale_ptr,
     cudaLaunchKernelEx(&config, kernel, (Tin *)input_ptr, (Tout *)output_ptr,
                        (float *)output_scale_ptr, (int *)cu_num_tokens_per_group_ptr,
                        (int *)cu_tiles_ptr, num_row, num_row_padded_size, intermediate_size,
-                       num_group, ktile_m, block1D22D);
+                       num_group, ktile_m, activation_clamp, block1D22D);
   } else {
     constexpr bool kUsePDL = false;
     kernels::act_mul_and_blockwise_quant_fusemoe_kernel<kUsePDL><<<grid, block, 0, stream>>>(
         (Tin *)input_ptr, (Tout *)output_ptr, (float *)output_scale_ptr,
         (int *)cu_num_tokens_per_group_ptr, (int *)cu_tiles_ptr, num_row, num_row_padded_size,
-        intermediate_size, num_group, ktile_m, block1D22D);
+        intermediate_size, num_group, ktile_m, activation_clamp, block1D22D);
   }
 }
 

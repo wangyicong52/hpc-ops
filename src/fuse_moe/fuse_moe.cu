@@ -71,7 +71,7 @@ void fuse_moe_blockwise_async(
     int num_gateup_waves, int num_down_waves, int num_tokens, int num_padded_tokens,
     int hidden_size, int intermediate_size, int num_topk, int num_expert_total,
     int num_expert_local, int gate_up_weight_scale_lastdim_pad4, int down_weight_scale_lastdim_pad4,
-    int rank_ep, cudaStream_t stream) {
+    int rank_ep, float activation_clamp, cudaStream_t stream) {
   int total_num_tokens = num_tokens * num_topk;
   int num_tokens_per_group_avg = total_num_tokens / num_expert_total;
 
@@ -101,7 +101,7 @@ void fuse_moe_blockwise_async(
   activation::act_mul_and_blockwise_quant_async(
       down_input_ptr, down_input_scale_ptr, gate_up_output_ptr, cu_num_tokens_per_group_ptr,
       cu_tiles_ptr, total_num_tokens, num_padded_tokens, intermediate_size, num_expert_local,
-      num_tokens_per_group_avg, use_pdl, stream);
+      num_tokens_per_group_avg, use_pdl, activation_clamp, stream);
 
   // 3. call down linear
   group_gemm::group_gemm_blockwise_fp8_async(

@@ -59,7 +59,7 @@ void fuse_moe_blockwise_async(
     int num_gateup_waves, int num_down_waves, int num_tokens, int num_padded_tokens,
     int hidden_size, int intermediate_size, int num_topk, int num_expert_total,
     int num_expert_local, int gate_up_weight_scale_lastdim_pad4, int down_weight_scale_lastdim_pad4,
-    int rank_ep, cudaStream_t stream);
+    int rank_ep, float activation_clamp, cudaStream_t stream);
 
 }  // namespace fuse_moe
 }  // namespace hpc

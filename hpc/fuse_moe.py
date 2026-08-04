@@ -211,6 +211,7 @@ def fuse_moe_blockwise_fp8(
     rank_ep: int,
     num_expert_total: int,
     shared_output: Tensor = None,
+    activation_clamp: float = 0.0,
 ) -> Tensor:
     """Run blockwise FP8 FusedMoE."""
     return torch.ops.hpc.fuse_moe_blockwise_fp8(
@@ -226,6 +227,7 @@ def fuse_moe_blockwise_fp8(
         rank_ep,
         num_expert_total,
         None,
+        activation_clamp,
     )
 
 
@@ -242,6 +244,7 @@ def fuse_moe_blockwise(
     num_expert_total: int,
     shared_output: Tensor = None,
     output: Tensor = None,
+    activation_clamp: float = 0.0,
 ) -> Tensor:
     """Run blockwise FP8 FusedMoE."""
     return torch.ops.hpc.fuse_moe_blockwise(
@@ -257,6 +260,7 @@ def fuse_moe_blockwise(
         rank_ep,
         num_expert_total,
         output,
+        activation_clamp,
     )
 
 
@@ -343,6 +347,7 @@ def fuse_moe_blockwise_fake(
     rank_ep: int,
     num_expert_total: int,
     output,
+    activation_clamp: float,
 ):
     return (
         output
@@ -365,6 +370,7 @@ def fuse_moe_blockwise_fp8_fake(
     rank_ep: int,
     num_expert_total: int,
     output,
+    activation_clamp: float,
 ):
     return (
         output

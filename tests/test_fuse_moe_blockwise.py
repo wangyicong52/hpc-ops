@@ -136,7 +136,7 @@ def naive_group_gemm(x, w, num_tokens_per_expert, cu_num_tokens_per_expert, xsca
     return y
 
 
-def naive_act_mul_and_blockwise_quant(gate_up_out):
+def naive_act_mul_and_blockwise_quant(gate_up_out, activation_clamp=0.0):
 
     def _quantize_blockwise_fp8(
         tensor: torch.Tensor,
@@ -184,6 +184,10 @@ def naive_act_mul_and_blockwise_quant(gate_up_out):
     # silu and mul
     gate_up = gate_up_out.float()
     gate, up = torch.chunk(gate_up.float(), 2, dim=1)
+    if activation_clamp and activation_clamp > 0:
+        limit = torch.tensor(activation_clamp, dtype=gate.dtype, device=gate.device)
+        gate = torch.minimum(gate, limit)
+        up = torch.clamp(up, min=-activation_clamp, max=activation_clamp)
     out = silu(gate) * up
 
     # block wise quant
@@ -221,6 +225,7 @@ def naive_fuse_moe_blockwise_fp8(
     rank_ep,
     num_expert,
     shared_output=None,
+    activation_clamp=0.0,
 ):
     num_expert_local = gate_up_weight.size(0)
     # count_and_gather
@@ -244,7 +249,9 @@ def naive_fuse_moe_blockwise_fp8(
     )
 
     # act_and_mul
-    down_input, down_input_scale = naive_act_mul_and_blockwise_quant(gate_up_output)
+    down_input, down_input_scale = naive_act_mul_and_blockwise_quant(
+        gate_up_output, activation_clamp
+    )
 
     # down_proj
     down_output = naive_group_gemm(
@@ -270,6 +277,7 @@ def naive_fuse_moe_blockwise_fp8(
 @pytest.mark.parametrize("rank_ep", [0, 1])
 @pytest.mark.parametrize("size_ep", [1, 4, 8])
 @pytest.mark.parametrize("has_shared_output", [False, True])
+@pytest.mark.parametrize("activation_clamp", [0.0])
 def test_fuse_moe_blockwise_fp8(
     num_tokens,
     num_topk,
@@ -279,6 +287,7 @@ def test_fuse_moe_blockwise_fp8(
     rank_ep,
     size_ep,
     has_shared_output,
+    activation_clamp,
 ):
     dtype = torch.float8_e4m3fn
 
@@ -330,6 +339,7 @@ def test_fuse_moe_blockwise_fp8(
         rank_ep,
         num_expert,
         shared_output,
+        activation_clamp,
     )
     gt = naive_fuse_moe_blockwise_fp8(
         x,
@@ -343,8 +353,88 @@ def test_fuse_moe_blockwise_fp8(
         rank_ep,
         num_expert,
         shared_output,
+        activation_clamp,
     )
 
     torch.cuda.synchronize()
 
     assert allclose(gt.to(torch.float32), my.to(torch.float32), rtol=0.01, atol=0.01)
+
+
+def test_fuse_moe_blockwise_fp8_clipped_swiglu():
+    dtype = torch.float8_e4m3fn
+    num_tokens = 64
+    num_topk = 8
+    hidden_size = 512
+    intermediate_size = 512
+    num_expert = 16
+    rank_ep = 0
+    activation_clamp = 1.0
+
+    topk_ids = torch.multinomial(
+        torch.ones((num_tokens, num_expert), dtype=torch.float, device="cuda"),
+        num_topk,
+        replacement=False,
+    ).to(torch.int32)
+    topk_ids, _ = torch.sort(topk_ids, dim=1)
+    topk_scale = torch.rand((num_tokens, num_topk), dtype=torch.float, device="cuda")
+    topk_scale = topk_scale / topk_scale.sum(dim=1, keepdim=True)
+
+    # Deliberately use large scales so many gate/up values exceed clamp.
+    x = (torch.randn((num_tokens, hidden_size), dtype=torch.float, device="cuda") * 2).to(dtype)
+    x_scale = torch.rand((num_tokens, hidden_size // 128), dtype=torch.float, device="cuda") * 2
+    gate_up_weight = (
+        torch.randn((num_expert, intermediate_size * 2, hidden_size), dtype=torch.float, device="cuda") * 2
+    ).to(dtype)
+    gate_up_weight_scale = (
+        torch.rand(
+            (num_expert, intermediate_size * 2 // 128, (hidden_size // 128 + 3) // 4 * 4),
+            dtype=torch.float,
+            device="cuda",
+        )
+        * 2
+    )
+    down_weight = (
+        torch.randn((num_expert, hidden_size, intermediate_size), dtype=torch.float, device="cuda") * 2
+    ).to(dtype)
+    down_weight_scale = (
+        torch.rand(
+            (num_expert, hidden_size // 128, (intermediate_size // 128 + 3) // 4 * 4),
+            dtype=torch.float,
+            device="cuda",
+        )
+        * 2
+    )
+
+    my = hpc.fuse_moe_blockwise_fp8(
+        x,
+        x_scale,
+        gate_up_weight,
+        gate_up_weight_scale,
+        down_weight,
+        down_weight_scale,
+        topk_ids,
+        topk_scale,
+        rank_ep,
+        num_expert,
+        None,
+        activation_clamp,
+    )
+    gt = naive_fuse_moe_blockwise_fp8(
+        x,
+        x_scale,
+        gate_up_weight,
+        gate_up_weight_scale,
+        down_weight,
+        down_weight_scale,
+        topk_ids,
+        topk_scale,
+        rank_ep,
+        num_expert,
+        None,
+        activation_clamp,
+    )
+
+    torch.cuda.synchronize()
+    assert torch.isfinite(my.float()).all()
+    assert allclose(gt.to(torch.float32), my.to(torch.float32), rtol=0.02, atol=0.02)
