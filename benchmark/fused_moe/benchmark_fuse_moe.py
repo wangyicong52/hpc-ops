@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import subprocess
 import sys
@@ -199,7 +200,8 @@ def build_env(backend: str, roots: Roots, gpu_id: int) -> dict:
 def dry_run(
     backend: str, roots: Roots, gpu_id: int,
     *, num_seq: int, hidden: int, intermediate_per_rank: int,
-    num_experts: int, topk: int, warmup: int, timeout: int,
+    num_experts: int, topk: int, activation_clamp: float,
+    warmup: int, timeout: int,
 ) -> tuple[bool, str]:
     """Try a 1-step kernel call at minimal shape to confirm the backend
     actually works.  Returns (ok, message).
@@ -213,6 +215,7 @@ def dry_run(
         "--num-expert-local", str(num_experts),
         "--num-expert-total", str(num_experts),
         "--num-topk", str(topk),
+        "--activation-clamp", str(activation_clamp),
         "--warmup", str(warmup),
         "--n-timed", "1",
     ]
@@ -308,6 +311,7 @@ class CellResult:
     intermediate_full: int
     intermediate_per_rank: int
     avg_per_group: float
+    activation_clamp: float
     median_us: Optional[float]
     mean_us: Optional[float]
     p10_us: Optional[float]
@@ -322,7 +326,8 @@ def profile_one(
     model: str, bs: int, tp: int, ep: int,
     output_dir: Path, tag: str,
     models: dict[str, ModelSpec],
-    *, warmup: int, iters: int, seed: int, nsys_attempts: int, nsys_timeout: int,
+    *, warmup: int, iters: int, seed: int, activation_clamp: float,
+    nsys_attempts: int, nsys_timeout: int,
 ) -> CellResult:
     spec = models[model]
     E_total, topk, H, N_full = spec.experts, spec.topk, spec.hidden, spec.intermediate
@@ -331,15 +336,38 @@ def profile_one(
             model=model, bs=bs, backend=backend, tp=tp, ep=ep,
             n_expert_total=E_total, n_expert_local=0, topk=topk,
             hidden=H, intermediate_full=N_full, intermediate_per_rank=0,
-            avg_per_group=0.0,
+            avg_per_group=0.0, activation_clamp=activation_clamp,
             median_us=None, mean_us=None, p10_us=None, n_samples=0,
             sgl_cfg_source=None, nsys_attempts=0,
             error=f"E={E_total} not divisible by ep={ep}",
+        )
+    if N_full % tp != 0:
+        return CellResult(
+            model=model, bs=bs, backend=backend, tp=tp, ep=ep,
+            n_expert_total=E_total, n_expert_local=E_total // ep, topk=topk,
+            hidden=H, intermediate_full=N_full, intermediate_per_rank=0,
+            avg_per_group=0.0, activation_clamp=activation_clamp,
+            median_us=None, mean_us=None, p10_us=None, n_samples=0,
+            sgl_cfg_source=None, nsys_attempts=0,
+            error=f"intermediate={N_full} not divisible by tp={tp}",
         )
 
     E_local = E_total // ep
     N_per_rank = N_full // tp
     avg = bs * topk / E_local
+    if backend == "hpcops" and (H % 128 != 0 or N_per_rank % 128 != 0):
+        return CellResult(
+            model=model, bs=bs, backend=backend, tp=tp, ep=ep,
+            n_expert_total=E_total, n_expert_local=E_local, topk=topk,
+            hidden=H, intermediate_full=N_full, intermediate_per_rank=N_per_rank,
+            avg_per_group=avg, activation_clamp=activation_clamp,
+            median_us=None, mean_us=None, p10_us=None, n_samples=0,
+            sgl_cfg_source=None, nsys_attempts=0,
+            error=(
+                "HPC blockwise FP8 requires hidden and intermediate-per-rank "
+                "to be 128-aligned"
+            ),
+        )
 
     cell_dir = output_dir / tag / backend
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -355,6 +383,7 @@ def profile_one(
         "--num-topk", str(topk),
         "--model", model, "--tp", str(tp), "--ep", str(ep),
         "--seed", str(seed),
+        "--activation-clamp", str(activation_clamp),
         "--warmup", str(warmup),
         "--n-timed", str(iters),
     ]
@@ -369,7 +398,7 @@ def profile_one(
             model=model, bs=bs, backend=backend, tp=tp, ep=ep,
             n_expert_total=E_total, n_expert_local=E_local, topk=topk,
             hidden=H, intermediate_full=N_full, intermediate_per_rank=N_per_rank,
-            avg_per_group=avg,
+            avg_per_group=avg, activation_clamp=activation_clamp,
             median_us=None, mean_us=None, p10_us=None, n_samples=0,
             sgl_cfg_source=None, nsys_attempts=attempts,
             error=f"nsys profile failed after {nsys_attempts} attempts",
@@ -381,7 +410,7 @@ def profile_one(
             model=model, bs=bs, backend=backend, tp=tp, ep=ep,
             n_expert_total=E_total, n_expert_local=E_local, topk=topk,
             hidden=H, intermediate_full=N_full, intermediate_per_rank=N_per_rank,
-            avg_per_group=avg,
+            avg_per_group=avg, activation_clamp=activation_clamp,
             median_us=None, mean_us=None, p10_us=None, n_samples=0,
             sgl_cfg_source=None, nsys_attempts=attempts,
             error="no :step samples in nsys output",
@@ -400,7 +429,7 @@ def profile_one(
         model=model, bs=bs, backend=backend, tp=tp, ep=ep,
         n_expert_total=E_total, n_expert_local=E_local, topk=topk,
         hidden=H, intermediate_full=N_full, intermediate_per_rank=N_per_rank,
-        avg_per_group=avg,
+        avg_per_group=avg, activation_clamp=activation_clamp,
         median_us=float(np.median(arr)),
         mean_us=float(np.mean(arr)),
         p10_us=float(np.percentile(arr, 10)),
@@ -485,6 +514,10 @@ def main() -> int:
                    help="NVTX-marked graph replays. The first two samples are dropped when reading nsys.")
     p.add_argument("--seed", type=int, default=0,
                    help="Random seed used by worker tensor builders.")
+    p.add_argument(
+        "--activation-clamp", type=float, default=0.0,
+        help="Clipped-SwiGLU limit. DeepSeek-V4 uses 10.0; 0 disables clipping.",
+    )
     p.add_argument("--nsys-attempts", type=int, default=3,
                    help="Retry count for each nsys profile cell.")
     p.add_argument("--nsys-timeout", type=int, default=600,
@@ -522,6 +555,16 @@ def main() -> int:
         p.error("timeouts must be >= 1 second")
     if args.dry_run_topk > args.dry_run_experts:
         p.error("--dry-run-topk must be <= --dry-run-experts")
+    if not math.isfinite(args.activation_clamp) or args.activation_clamp < 0.0:
+        p.error("--activation-clamp must be finite and >= 0")
+    if args.activation_clamp != 0.0 and any(
+        backend != "hpcops" for backend in args.backends
+    ):
+        p.error(
+            "nonzero --activation-clamp currently requires "
+            "--providers hpcops because other providers do not implement "
+            "the same clipped-SwiGLU path"
+        )
     models = dict(MODELS)
     for name, spec in args.model_shape:
         models[name] = spec
@@ -560,6 +603,7 @@ def main() -> int:
             intermediate_per_rank=args.dry_run_intermediate,
             num_experts=args.dry_run_experts,
             topk=args.dry_run_topk,
+            activation_clamp=args.activation_clamp,
             warmup=args.warmup,
             timeout=args.dry_run_timeout,
         )
@@ -585,6 +629,7 @@ def main() -> int:
                         b, roots, args.gpu, model, bs, args.tp, args.ep,
                         output_dir, tag, models,
                         warmup=args.warmup, iters=args.iters, seed=args.seed,
+                        activation_clamp=args.activation_clamp,
                         nsys_attempts=args.nsys_attempts,
                         nsys_timeout=args.nsys_timeout,
                     )

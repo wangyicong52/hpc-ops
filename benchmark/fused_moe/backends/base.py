@@ -32,6 +32,7 @@ class BenchSpec:
     tp: int = 1
     ep: int = 1
     seed: int = 0
+    activation_clamp: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +128,92 @@ def build_fp8_weights(
         w2_fp8[e], s2 = scaled_fp8_quant(w2_half[e])
         w1_scale[e, 0, 0] = s1
         w2_scale[e, 0, 0] = s2
+    return w1_fp8, w2_fp8, w1_scale, w2_scale
+
+
+def _quantize_fp8_blockwise_2d(
+    value: torch.Tensor,
+    *,
+    block_n: int = 128,
+    block_k: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor with one FP32 scale per block."""
+    n, k = value.shape
+    if n % block_n != 0 or k % block_k != 0:
+        raise ValueError(
+            f"blockwise FP8 requires aligned shape, got {(n, k)} for "
+            f"block {(block_n, block_k)}"
+        )
+
+    blocks = value.float().reshape(n // block_n, block_n, k // block_k, block_k)
+    scales = blocks.abs().amax(dim=(1, 3)).clamp_min(1e-6) / 448.0
+    quantized = (blocks / scales[:, None, :, None]).reshape(n, k).to(DTYPE_FP8)
+    return quantized, scales
+
+
+def _pad_scale_k(scales: torch.Tensor) -> torch.Tensor:
+    """Pad the scale K dimension to the four-element HPC ABI alignment."""
+    padded_k = (scales.shape[-1] + 3) // 4 * 4
+    if padded_k == scales.shape[-1]:
+        return scales
+    padded = torch.ones(
+        (*scales.shape[:-1], padded_k),
+        dtype=scales.dtype,
+        device=scales.device,
+    )
+    padded[..., :scales.shape[-1]] = scales
+    return padded
+
+
+def build_blockwise_fp8_activation(
+    num_seq: int,
+    hidden: int,
+    *,
+    seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build production-layout FP8 activation and per-token 1x128 scales."""
+    value = build_activation(num_seq, hidden, seed=seed)
+    return _quantize_fp8_blockwise_2d(value, block_n=1)
+
+
+def build_blockwise_fp8_weights(
+    num_expert_local: int,
+    intermediate_per_rank: int,
+    hidden: int,
+    *,
+    seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build DSV4-layout FP8 weights and padded 128x128 block scales."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    E, N, K = num_expert_local, intermediate_per_rank, hidden
+    if N % 128 != 0 or K % 128 != 0:
+        raise ValueError(
+            "HPC blockwise FP8 requires hidden and intermediate-per-rank "
+            f"to be 128-aligned, got hidden={K}, intermediate={N}"
+        )
+
+    w1_fp8 = torch.empty((E, 2 * N, K), dtype=DTYPE_FP8, device="cuda")
+    w2_fp8 = torch.empty((E, K, N), dtype=DTYPE_FP8, device="cuda")
+    w1_scale = torch.empty((E, 2 * N // 128, (K // 128 + 3) // 4 * 4),
+                           dtype=torch.float32, device="cuda")
+    w2_scale = torch.empty((E, K // 128, (N // 128 + 3) // 4 * 4),
+                           dtype=torch.float32, device="cuda")
+
+    # Quantize one expert at a time to avoid retaining multi-gigabyte BF16
+    # source weights alongside the final FP8 tensors.
+    for expert in range(E):
+        w1_value = torch.randn(
+            (2 * N, K), dtype=DTYPE_HALF, device="cuda", generator=g,
+        )
+        w1_fp8[expert], scales = _quantize_fp8_blockwise_2d(w1_value)
+        w1_scale[expert] = _pad_scale_k(scales)
+
+        w2_value = torch.randn(
+            (K, N), dtype=DTYPE_HALF, device="cuda", generator=g,
+        )
+        w2_fp8[expert], scales = _quantize_fp8_blockwise_2d(w2_value)
+        w2_scale[expert] = _pad_scale_k(scales)
+
     return w1_fp8, w2_fp8, w1_scale, w2_scale
 
 
@@ -227,6 +314,7 @@ def spec_to_argv(spec: BenchSpec) -> list[str]:
         "--tp", str(spec.tp),
         "--ep", str(spec.ep),
         "--seed", str(spec.seed),
+        "--activation-clamp", str(spec.activation_clamp),
     ]
 
 
@@ -242,4 +330,5 @@ def spec_from_args(args) -> BenchSpec:
         tp=args.tp,
         ep=args.ep,
         seed=args.seed,
+        activation_clamp=args.activation_clamp,
     )

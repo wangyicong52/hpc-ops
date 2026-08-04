@@ -32,10 +32,9 @@ export VLLM_ROOT=/workspace/vllm
 export SGLANG_ROOT=/workspace/sglang
 ```
 
-For the HPC-Ops provider, activation quantization uses the local
-`hpc.scaled_fp8_quant` operator. Shared FP8 weight construction still prefers
-SGLang's `scaled_fp8_quant`, then vLLM `_custom_ops.scaled_fp8_quant`, and
-finally a local torch fallback.
+The HPC-Ops provider constructs production-layout blockwise FP8 activations,
+weights, and scales locally before entering the measured range. Optional
+comparison providers retain their own tensor builders and quantization paths.
 
 ## Usage
 
@@ -79,6 +78,27 @@ python3 benchmark/fused_moe/benchmark_fuse_moe.py \
   --bs 4 16 64 \
   --providers hpcops
 ```
+
+DeepSeek-V4 FP8 TP4 production shape with clipped-SwiGLU:
+
+```bash
+python3 benchmark/fused_moe/benchmark_fuse_moe.py \
+  --model-shape deepseek-v4-fp8:256:6:4096:2048 \
+  --models deepseek-v4-fp8 \
+  --tp 4 --ep 1 \
+  --bs 8192 6656 \
+  --activation-clamp 10.0 \
+  --providers hpcops
+```
+
+The HPC-Ops provider prebuilds dynamic per-token 1x128 activation scales and
+128x128 weight scales, then times `hpc.fuse_moe_blockwise` with a preallocated
+output tensor. Input quantization and output allocation are intentionally
+outside the measured range to match the production fused-MoE call boundary.
+Nonzero `--activation-clamp` is restricted to HPC-Ops-only runs until the other
+providers implement the same clipped-SwiGLU semantics. HPC-Ops cells whose
+hidden or per-rank intermediate dimension is not 128-aligned are reported as
+unsupported instead of invoking the kernel.
 
 The benchmark auto-discovers the local HPC-Ops build. To use a specific checkout
 for an optional provider, pass the root explicitly or set the corresponding
