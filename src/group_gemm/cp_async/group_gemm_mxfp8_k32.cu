@@ -248,6 +248,16 @@ __global__ void __launch_bounds__(128, kMinBlocks)
       __syncthreads();
 
       auto scale_add = [&](auto &tCr_scaled_mn, int ik) {
+        int b_exponents[kFragM];
+#pragma unroll
+        for (int frag_m = 0; frag_m < kFragM; ++frag_m) {
+          const int local_output_row = get<0>(tI_mn(frag_m, 0));
+          const uint8_t b_code =
+              WeightScaleShm[ismem_read * Config::kWeightScaleStageBytes +
+                             local_output_row * kScaleGroupsPerTile + ik];
+          b_exponents[frag_m] = static_cast<int>(b_code) - 254;
+        }
+
 #pragma unroll
         for (int frag_n = 0; frag_n < kFragN; ++frag_n) {
           const int group_row = itile_m * kTileM + get<1>(tI_mn(0, frag_n));
@@ -262,13 +272,9 @@ __global__ void __launch_bounds__(128, kMinBlocks)
           }
 #pragma unroll
           for (int frag_m = 0; frag_m < kFragM; ++frag_m) {
-            const int local_output_row = get<0>(tI_mn(frag_m, 0));
-            const uint8_t b_code =
-                WeightScaleShm[ismem_read * Config::kWeightScaleStageBytes +
-                               local_output_row * kScaleGroupsPerTile + ik];
+            const int exponent = static_cast<int>(a_code) + b_exponents[frag_m];
             tDr_mn(frag_m, frag_n) =
-                mxfp8::scale_accum(tCr_scaled_mn(frag_m, frag_n), a_code, b_code) +
-                tDr_mn(frag_m, frag_n);
+                mxfp8::scale_accum_exp(tCr_scaled_mn(frag_m, frag_n), exponent) + tDr_mn(frag_m, frag_n);
           }
         }
       };

@@ -80,6 +80,44 @@ def test_group_gemm_mxfp8_k32_k192_six_scale_groups():
     torch.testing.assert_close(out.float(), ref.float(), rtol=3e-3, atol=3e-2)
 
 
+@pytest.mark.parametrize("n,k", [(6144, 192), (384, 6144)])
+def test_group_gemm_mxfp8_k32_adversarial_bitpattern(n, k):
+    num_group = 4
+    seqlens = torch.tensor([1, 0, 2, 5], dtype=torch.int32, device="cuda")
+    cu = torch.cumsum(
+        torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), seqlens]), dim=0
+    ).to(torch.int32)
+    total = int(cu[-1].item())
+    groups = k // 32
+
+    base = torch.ones((total, groups, 32), dtype=torch.float32, device="cuda")
+    signs = torch.where(
+        torch.arange(32, device="cuda") % 2 == 0,
+        torch.ones((), device="cuda"),
+        -torch.ones((), device="cuda"),
+    )
+    base[1::2] *= signs
+    x = base.reshape(total, k).to(torch.float8_e4m3fn)
+
+    w_base = torch.ones((num_group, n, groups, 32), dtype=torch.float32, device="cuda")
+    w_base[:, 1::3] *= signs
+    w = w_base.reshape(num_group, n, k).to(torch.float8_e4m3fn)
+
+    scale_codes = torch.tensor([0, 1, 120, 127, 253, 254], dtype=torch.uint8, device="cuda")
+    xs = scale_codes[torch.arange(total * groups, device="cuda") % scale_codes.numel()].reshape(
+        total, groups
+    )
+    ws = scale_codes[
+        (torch.arange(num_group * n * groups, device="cuda") * 5) % scale_codes.numel()
+    ].reshape(num_group, n, groups)
+
+    hpc.validate_mxfp8_k32_scale_codes(xs, ws)
+    hpc.validate_mxfp8_k32_metadata(seqlens, cu, total)
+    out = hpc.group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    ref = ref_group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    assert torch.equal(out.cpu().view(torch.int16), ref.cpu().view(torch.int16))
+
+
 def test_group_gemm_mxfp8_k32_graph_and_output():
     x, xs, w, ws, seqlens, cu = make_inputs(
         num_group=2, n=384, k=6144, seqlens_list=[2, 2], seed=456
