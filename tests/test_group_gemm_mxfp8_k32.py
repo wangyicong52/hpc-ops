@@ -94,6 +94,29 @@ def test_group_gemm_mxfp8_k32_graph_and_output():
     assert torch.isfinite(output).all()
 
 
+@pytest.mark.parametrize("avg", [8, 16, 32, 48, 64])
+@pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
+def test_group_gemm_mxfp8_k32_dispatch_coverage(avg, n, k):
+    seqlens_list = [avg, avg, 0, max(1, avg // 2)]
+    x, xs, w, ws, seqlens, cu = make_inputs(
+        num_group=4, n=n, k=k, seqlens_list=seqlens_list, seed=avg + n
+    )
+    hpc.validate_mxfp8_k32_metadata(seqlens, cu, x.shape[0])
+    out = hpc.group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    ref = ref_group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    rel = torch.linalg.vector_norm((out.float() - ref.float()).flatten()) / torch.linalg.vector_norm(
+        ref.float().flatten()
+    )
+    assert rel.item() < 3e-3
+
+
+def test_group_gemm_mxfp8_k32_metadata_validator():
+    seqlens = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    bad_cu = torch.tensor([0, 2, 3], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="differences"):
+        hpc.validate_mxfp8_k32_metadata(seqlens, bad_cu, 3)
+
+
 def test_group_gemm_mxfp8_k32_rejects_scale_255_in_setup():
     scale = torch.tensor([254, 255], dtype=torch.uint8, device="cuda")
     with pytest.raises(ValueError, match="255"):

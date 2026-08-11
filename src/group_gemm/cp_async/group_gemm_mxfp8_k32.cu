@@ -221,6 +221,7 @@ __global__ void __launch_bounds__(128, kMinBlocks)
           }
         }
       }
+      __syncthreads();
     }
 
     auto tCrh = make_tensor_like<cute::bfloat16_t>(tCr);
@@ -292,20 +293,10 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
       launch(Int<8>{}, tile_k_tag, stage_tag);
     } else if (num_seq_per_group_avg <= 16) {
       launch(Int<16>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 32) {
+    } else if constexpr (decltype(tile_k_tag)::value == 64) {
       launch(Int<32>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 48) {
-      launch(Int<48>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 64) {
-      launch(Int<64>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 96) {
-      launch(Int<48>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 128) {
-      launch(Int<32>{}, tile_k_tag, stage_tag);
-    } else if (num_seq_per_group_avg <= 144) {
-      launch(Int<48>{}, tile_k_tag, stage_tag);
     } else {
-      launch(Int<64>{}, tile_k_tag, stage_tag);
+      launch(Int<16>{}, tile_k_tag, stage_tag);
     }
   };
 

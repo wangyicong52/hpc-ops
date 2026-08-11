@@ -219,6 +219,26 @@ def validate_mxfp8_k32_scale_codes(*scales: Tensor) -> None:
             raise ValueError("MXFP8 K32 scale code 255 is unsupported")
 
 
+def validate_mxfp8_k32_metadata(seqlens: Tensor, cu_seqlens: Tensor, total_tokens: int) -> None:
+    """Validate grouped-row metadata outside captured hot paths."""
+    if seqlens.dtype != torch.int32 or cu_seqlens.dtype != torch.int32:
+        raise ValueError("seqlens and cu_seqlens must be int32")
+    if seqlens.numel() + 1 != cu_seqlens.numel():
+        raise ValueError("cu_seqlens must have seqlens.numel() + 1 entries")
+    seqlens_cpu = seqlens.detach().cpu()
+    cu_cpu = cu_seqlens.detach().cpu()
+    if int(cu_cpu[0].item()) != 0:
+        raise ValueError("cu_seqlens[0] must be 0")
+    if torch.any(seqlens_cpu < 0):
+        raise ValueError("seqlens must be non-negative")
+    if torch.any(cu_cpu[1:] < cu_cpu[:-1]):
+        raise ValueError("cu_seqlens must be monotonic")
+    if not torch.equal(cu_cpu[1:] - cu_cpu[:-1], seqlens_cpu):
+        raise ValueError("cu_seqlens differences must match seqlens")
+    if int(cu_cpu[-1].item()) != int(total_tokens):
+        raise ValueError("cu_seqlens[-1] must equal total_tokens")
+
+
 @torch.library.register_fake("hpc::group_gemm_fp8")
 def group_gemm_fp8_fake(
     x, weight, seqlens, cu_seqlens, y_scale, num_seq_per_group_avg, output, tma_des, task_map

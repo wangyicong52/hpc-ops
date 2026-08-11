@@ -107,27 +107,21 @@ def group_by_expert(x, x_scale, topk_ids, experts):
     return xg, sg, seqlens_t, cu
 
 
-def pick_hpc_bm(avg):
+def pick_gate_bm(avg):
+    if avg <= 8:
+        return 8
+    return 16
+
+
+def pick_down_bm(avg):
     if avg <= 8:
         return 8
     if avg <= 16:
         return 16
-    if avg <= 32:
-        return 32
-    if avg <= 48:
-        return 48
-    if avg <= 64:
-        return 64
-    if avg <= 96:
-        return 48
-    if avg <= 128:
-        return 32
-    if avg <= 144:
-        return 48
-    return 64
+    return 32
 
 
-def stats(topk_ids, experts, bm):
+def stats(topk_ids, experts, bm, prefix):
     counts = torch.bincount(topk_ids.flatten().to(torch.int64), minlength=experts).cpu().tolist()
     counts_sorted = sorted(counts)
     routed = sum(counts)
@@ -141,9 +135,9 @@ def stats(topk_ids, experts, bm):
         "expert_tokens_p90": pct(0.9),
         "expert_tokens_p99": pct(0.99),
         "expert_tokens_max": max(counts),
-        "hpc_bm": bm,
-        "hpc_padded_rows": padded,
-        "hpc_padding_ratio": padded / routed if routed else 0.0,
+        f"{prefix}_bm": bm,
+        f"{prefix}_padded_rows": padded,
+        f"{prefix}_padding_ratio": padded / routed if routed else 0.0,
     }
 
 
@@ -184,7 +178,10 @@ def main():
     args = p.parse_args()
 
     print("device", torch.cuda.get_device_name(0), flush=True)
+    print("hpc", hpc.__file__, flush=True)
+    print("built", hpc.__built_json__, flush=True)
     w13, w2, s13, s2 = load_slice(args.weights, args.experts)
+    hpc.validate_mxfp8_k32_scale_codes(s13, s2)
     rows = []
     with open(args.jsonl, "w") as out_file:
         for m in [int(x) for x in args.model_batches.replace(",", " ").split()]:
@@ -199,6 +196,7 @@ def main():
                 topk_ids, _ = make_topk(m, args.experts, args.topk, mode, seed=2000 + m)
                 gate_x, gate_s, seqlens, cu = group_by_expert(hq, hs, topk_ids, args.experts)
                 down_x, down_s, _, _ = group_by_expert(dq, ds, topk_ids, args.experts)
+                hpc.validate_mxfp8_k32_metadata(seqlens, cu, gate_x.shape[0])
                 gate_out = torch.empty((gate_x.shape[0], 2 * args.intermediate), dtype=torch.bfloat16, device="cuda")
                 down_out = torch.empty((down_x.shape[0], args.hidden), dtype=torch.bfloat16, device="cuda")
 
@@ -226,7 +224,9 @@ def main():
                     "down_p90_us": sorted(down_samples)[int(0.9 * (len(down_samples) - 1))],
                     "iters": iters,
                 }
-                row.update(stats(topk_ids, args.experts, pick_hpc_bm(gate_x.shape[0] / args.experts)))
+                avg = gate_x.shape[0] / args.experts
+                row.update(stats(topk_ids, args.experts, pick_gate_bm(avg), "gate"))
+                row.update(stats(topk_ids, args.experts, pick_down_bm(avg), "down"))
                 rows.append(row)
                 out_file.write(json.dumps(row, sort_keys=True) + "\n")
                 out_file.flush()
