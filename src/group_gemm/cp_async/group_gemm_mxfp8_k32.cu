@@ -294,14 +294,16 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
   };
 
   auto dispatch_m = [&](auto tile_k_tag, auto stage_tag) {
-    if (num_seq_per_group_avg <= 8) {
-      launch(Int<8>{}, tile_k_tag, stage_tag);
+    if constexpr (decltype(tile_k_tag)::value == 64) {
+      launch(Int<32>{}, tile_k_tag, stage_tag);
     } else if (num_seq_per_group_avg <= 16) {
       launch(Int<16>{}, tile_k_tag, stage_tag);
     } else if constexpr (decltype(tile_k_tag)::value == 128) {
-      launch(Int<32>{}, tile_k_tag, stage_tag);
-    } else if constexpr (decltype(tile_k_tag)::value == 64) {
-      launch(Int<32>{}, tile_k_tag, stage_tag);
+      if (num_seq_per_group_avg <= 64) {
+        launch(Int<16>{}, tile_k_tag, stage_tag);
+      } else {
+        launch(Int<32>{}, tile_k_tag, stage_tag);
+      }
     } else {
       launch(Int<16>{}, tile_k_tag, stage_tag);
     }

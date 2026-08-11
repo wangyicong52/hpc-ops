@@ -94,10 +94,10 @@ def test_group_gemm_mxfp8_k32_graph_and_output():
     assert torch.isfinite(output).all()
 
 
-@pytest.mark.parametrize("avg", [8, 16, 32, 48, 64])
+@pytest.mark.parametrize("avg", [8, 16, 17, 64, 65])
 @pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
 def test_group_gemm_mxfp8_k32_dispatch_coverage(avg, n, k):
-    seqlens_list = [avg, avg, 0, max(1, avg // 2)]
+    seqlens_list = [avg, avg, 0, 2 * avg]
     x, xs, w, ws, seqlens, cu = make_inputs(
         num_group=4, n=n, k=k, seqlens_list=seqlens_list, seed=avg + n
     )
