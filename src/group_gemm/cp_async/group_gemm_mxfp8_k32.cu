@@ -254,6 +254,11 @@ struct MXFP8K32LaunchPolicy<8> {
   static constexpr int kMinBlocks = 5;
 };
 
+template <>
+struct MXFP8K32LaunchPolicy<32> {
+  static constexpr int kMinBlocks = 3;
+};
+
 void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_scale_ptr,
                                 const void *w_ptr, const void *w_scale_ptr,
                                 const void *seqlens_ptr, const void *cu_seqlens_ptr, int m, int n,
@@ -293,6 +298,8 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
       launch(Int<8>{}, tile_k_tag, stage_tag);
     } else if (num_seq_per_group_avg <= 16) {
       launch(Int<16>{}, tile_k_tag, stage_tag);
+    } else if constexpr (decltype(tile_k_tag)::value == 128) {
+      launch(Int<32>{}, tile_k_tag, stage_tag);
     } else if constexpr (decltype(tile_k_tag)::value == 64) {
       launch(Int<32>{}, tile_k_tag, stage_tag);
     } else {

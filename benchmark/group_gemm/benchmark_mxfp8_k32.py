@@ -110,7 +110,9 @@ def group_by_expert(x, x_scale, topk_ids, experts):
 def pick_gate_bm(avg):
     if avg <= 8:
         return 8
-    return 16
+    if avg <= 16:
+        return 16
+    return 32
 
 
 def pick_down_bm(avg):
