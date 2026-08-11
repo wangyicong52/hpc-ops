@@ -86,9 +86,12 @@ struct MXFP8K32GemmConfig : public FP8GemmConfig<Tin_, Tout_, kTileM_, kTileN_, 
   using Base = FP8GemmConfig<Tin_, Tout_, kTileM_, kTileN_, kTileK_, kStage_>;
   static constexpr int kWeightScaleStageBytes = kTileN_ * (kTileK_ / 32);
   static constexpr int kWeightScaleBytes = kWeightScaleStageBytes * kStage_;
+  static constexpr int kXScaleStageBytes = kTileK_ == 128 ? kTileM_ * (kTileK_ / 32) : 0;
+  static constexpr int kXScaleBytes = kXScaleStageBytes * kStage_;
   static constexpr int kMainloopShmSize =
-      Base::shm_xw + kWeightScaleBytes > Base::shm_y ? Base::shm_xw + kWeightScaleBytes
-                                                     : Base::shm_y;
+      Base::shm_xw + kWeightScaleBytes + kXScaleBytes > Base::shm_y
+          ? Base::shm_xw + kWeightScaleBytes + kXScaleBytes
+          : Base::shm_y;
   static constexpr int kShmSize = kMainloopShmSize;
 };
 

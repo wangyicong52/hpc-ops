@@ -16,6 +16,30 @@ namespace hpc {
 namespace group_gemm_cp_async {
 namespace kernels {
 
+__device__ __forceinline__ void cp_async_ca_4_zfill(uint8_t *__restrict__ smem_ptr,
+                                                    const uint8_t *__restrict__ gmem_ptr,
+                                                    bool pred_guard = true) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint32_t smem_int_ptr = cute::cast_smem_ptr_to_uint(smem_ptr);
+  int src_size = pred_guard ? 4 : 0;
+  asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 4, %2;\n" ::"r"(
+                   smem_int_ptr),
+               "l"(gmem_ptr), "r"(src_size));
+#else
+  if (pred_guard) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      smem_ptr[i] = gmem_ptr[i];
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      smem_ptr[i] = 0;
+    }
+  }
+#endif
+}
+
 template <typename Config>
 __device__ __forceinline__ void load_weight_scale_tile(
     uint8_t *__restrict__ weight_scale_smem, const uint8_t *__restrict__ weight_scale_gmem,
@@ -31,9 +55,35 @@ __device__ __forceinline__ void load_weight_scale_tile(
         itile_k * kScaleBytesPerRow;
     uint8_t *row_scale_smem = weight_scale_smem + stage * Config::kWeightScaleStageBytes +
                               threadIdx.x * kScaleBytesPerRow;
+    if constexpr (kTileK == 128) {
+      cp_async_ca_4_zfill(row_scale_smem, weight_scale_gmem + global_scale_offset, true);
+    } else {
 #pragma unroll
-    for (int i = 0; i < kScaleBytesPerRow; ++i) {
-      row_scale_smem[i] = weight_scale_gmem[global_scale_offset + i];
+      for (int i = 0; i < kScaleBytesPerRow; ++i) {
+        row_scale_smem[i] = weight_scale_gmem[global_scale_offset + i];
+      }
+    }
+  }
+}
+
+template <typename Config>
+__device__ __forceinline__ void load_x_scale_tile(
+    uint8_t *__restrict__ x_scale_smem, const uint8_t *__restrict__ x_scale_gmem, int start_token,
+    int group_m, int itile_m, int itile_k, int num_x_scale_k, int stage) {
+  constexpr int kTileM = Config::kTileM;
+  constexpr int kTileK = Config::kTileK;
+  constexpr int kScaleBytesPerRow = kTileK / 32;
+
+  if constexpr (kTileK == 128) {
+    if (threadIdx.x < kTileM) {
+      const int group_row = itile_m * kTileM + threadIdx.x;
+      const bool pred = group_row < group_m;
+      const uint64_t global_scale_offset =
+          (static_cast<uint64_t>(start_token) + group_row) * num_x_scale_k +
+          itile_k * kScaleBytesPerRow;
+      uint8_t *row_scale_smem =
+          x_scale_smem + stage * Config::kXScaleStageBytes + threadIdx.x * kScaleBytesPerRow;
+      cp_async_ca_4_zfill(row_scale_smem, x_scale_gmem + global_scale_offset, pred);
     }
   }
 }
@@ -66,6 +116,7 @@ __global__ void __launch_bounds__(128, kMinBlocks)
   Tin *Ashm = reinterpret_cast<Tin *>(shm_data);
   Tin *Bshm = Ashm + cosize(SmemLayoutA{});
   uint8_t *WeightScaleShm = reinterpret_cast<uint8_t *>(Bshm + cosize(SmemLayoutB{}));
+  uint8_t *XScaleShm = WeightScaleShm + Config::kWeightScaleBytes;
   int *shm_tiles = reinterpret_cast<int *>(shm_data + Config::kMainloopShmSize);
   Tout *Cshm = reinterpret_cast<Tout *>(shm_data);
 
@@ -169,6 +220,8 @@ __global__ void __launch_bounds__(128, kMinBlocks)
         cute::copy(g2s_tiled_copy_b, tgB_copy(_, _, _, i), tsB_copy(_, _, _, i));
         load_weight_scale_tile<Config>(WeightScaleShm, weight_scale_ptr, igroup, itile_n, i, n, k,
                                        i);
+        load_x_scale_tile<Config>(XScaleShm, x_scale_ptr, start_token, group_m, itile_m, i,
+                                  num_x_scale_k, i);
       }
       cp_async_fence();
       ++itile_to_read;
@@ -183,6 +236,8 @@ __global__ void __launch_bounds__(128, kMinBlocks)
                    tsB_copy(_, _, _, ismem_write));
         load_weight_scale_tile<Config>(WeightScaleShm, weight_scale_ptr, igroup, itile_n,
                                        itile_to_read, n, k, ismem_write);
+        load_x_scale_tile<Config>(XScaleShm, x_scale_ptr, start_token, group_m, itile_m,
+                                  itile_to_read, num_x_scale_k, ismem_write);
         ++itile_to_read;
         ismem_write = (ismem_write + 1) % kStage;
       }
@@ -197,7 +252,10 @@ __global__ void __launch_bounds__(128, kMinBlocks)
         for (int frag_n = 0; frag_n < kFragN; ++frag_n) {
           const int group_row = itile_m * kTileM + get<1>(tI_mn(0, frag_n));
           uint8_t a_code = 0;
-          if (group_row < group_m) {
+          if constexpr (kTileK == 128) {
+            a_code = XScaleShm[ismem_read * Config::kXScaleStageBytes +
+                               get<1>(tI_mn(0, frag_n)) * kScaleGroupsPerTile + ik];
+          } else if (group_row < group_m) {
             a_code = x_scale_ptr[(static_cast<uint64_t>(start_token) + group_row) *
                                      num_x_scale_k +
                                  itile * kScaleGroupsPerTile + ik];
