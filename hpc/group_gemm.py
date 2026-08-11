@@ -197,6 +197,28 @@ def group_gemm_blockwise_fp8(
     )
 
 
+def group_gemm_mxfp8_k32(
+    x: Tensor,
+    x_scale: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    seqlens: Tensor,
+    cu_seqlens: Tensor,
+    output: Optional[Tensor] = None,
+) -> Tensor:
+    """Run exact MXFP8 K32 grouped GEMM for MiniMax-M3 Gate/Down shapes."""
+    return torch.ops.hpc.group_gemm_mxfp8_k32(
+        x, x_scale, weight, weight_scale, seqlens, cu_seqlens, output
+    )
+
+
+def validate_mxfp8_k32_scale_codes(*scales: Tensor) -> None:
+    """Fail fast on unsupported UE8M0 scale code 255 outside captured hot paths."""
+    for scale in scales:
+        if torch.any(scale == 255):
+            raise ValueError("MXFP8 K32 scale code 255 is unsupported")
+
+
 @torch.library.register_fake("hpc::group_gemm_fp8")
 def group_gemm_fp8_fake(
     x, weight, seqlens, cu_seqlens, y_scale, num_seq_per_group_avg, output, tma_des, task_map
@@ -225,3 +247,10 @@ def group_gemm_blockwise_fp8_fake(
     task_map,
 ):
     return torch.empty((x.shape[0], weight.shape[1]), dtype=torch.bfloat16)
+
+
+@torch.library.register_fake("hpc::group_gemm_mxfp8_k32")
+def group_gemm_mxfp8_k32_fake(x, x_scale, weight, weight_scale, seqlens, cu_seqlens, output=None):
+    if output is not None:
+        return output
+    return torch.empty((x.shape[0], weight.shape[1]), dtype=torch.bfloat16, device=x.device)

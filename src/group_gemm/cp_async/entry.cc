@@ -5,6 +5,7 @@
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <optional>
 #include <tuple>
 
 #include "src/group_gemm/cp_async/build_task_map.h"
@@ -142,6 +143,82 @@ torch::Tensor group_gemm_fp8_scatter_entry(
   return y;
 }
 
+torch::Tensor group_gemm_mxfp8_k32_entry(
+    const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &weight,
+    const torch::Tensor &weight_scale, const torch::Tensor &seqlens,
+    const torch::Tensor &cu_seqlens, std::optional<torch::Tensor> output) {
+  TORCH_CHECK(x.is_cuda() && x_scale.is_cuda() && weight.is_cuda() && weight_scale.is_cuda(),
+              "x, x_scale, weight, and weight_scale must be CUDA tensors");
+  TORCH_CHECK(seqlens.is_cuda() && cu_seqlens.is_cuda(),
+              "seqlens and cu_seqlens must be CUDA tensors");
+  TORCH_CHECK(x.device() == weight.device() && x.device() == x_scale.device() &&
+                  x.device() == weight_scale.device() && x.device() == seqlens.device() &&
+                  x.device() == cu_seqlens.device(),
+              "all tensors must be on the same CUDA device");
+  TORCH_CHECK(x.is_contiguous() && x_scale.is_contiguous() && weight.is_contiguous() &&
+                  weight_scale.is_contiguous() && seqlens.is_contiguous() &&
+                  cu_seqlens.is_contiguous(),
+              "all tensors must be contiguous");
+  TORCH_CHECK(x.scalar_type() == at::kFloat8_e4m3fn, "x must be float8_e4m3fn");
+  TORCH_CHECK(weight.scalar_type() == at::kFloat8_e4m3fn, "weight must be float8_e4m3fn");
+  TORCH_CHECK(x_scale.scalar_type() == at::kByte, "x_scale must be uint8");
+  TORCH_CHECK(weight_scale.scalar_type() == at::kByte, "weight_scale must be uint8");
+  TORCH_CHECK(seqlens.scalar_type() == at::kInt, "seqlens must be int32");
+  TORCH_CHECK(cu_seqlens.scalar_type() == at::kInt, "cu_seqlens must be int32");
+  TORCH_CHECK(x.dim() == 2, "x must be [R, K]");
+  TORCH_CHECK(x_scale.dim() == 2, "x_scale must be [R, K/32]");
+  TORCH_CHECK(weight.dim() == 3, "weight must be [E, N, K]");
+  TORCH_CHECK(weight_scale.dim() == 3, "weight_scale must be [E, N, K/32]");
+  TORCH_CHECK(seqlens.dim() == 1, "seqlens must be [E]");
+  TORCH_CHECK(cu_seqlens.dim() == 1, "cu_seqlens must be [E+1]");
+
+  auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+  int total_tokens = x.size(0);
+  int k = x.size(1);
+  int num_group = weight.size(0);
+  int n = weight.size(1);
+  TORCH_CHECK(weight.size(2) == k, "weight K dimension must match x");
+  TORCH_CHECK(x_scale.size(0) == total_tokens && x_scale.size(1) == k / 32,
+              "x_scale shape must be [R, K/32]");
+  TORCH_CHECK(weight_scale.size(0) == num_group && weight_scale.size(1) == n &&
+                  weight_scale.size(2) == k / 32,
+              "weight_scale shape must be [E, N, K/32]");
+  TORCH_CHECK(seqlens.size(0) == num_group, "seqlens shape must be [E]");
+  TORCH_CHECK(cu_seqlens.size(0) == num_group + 1, "cu_seqlens shape must be [E+1]");
+  TORCH_CHECK(num_group >= 1 && num_group <= 512, "E must be in [1, 512]");
+  TORCH_CHECK((n == 384 && k == 6144) || (n == 6144 && k == 192),
+              "group_gemm_mxfp8_k32 only supports Gate (N,K)=(384,6144) "
+              "or Down (N,K)=(6144,192)");
+  TORCH_CHECK(n % 64 == 0, "N must be a multiple of 64");
+  TORCH_CHECK(k % 32 == 0, "K must be a multiple of 32");
+  TORCH_CHECK(x.get_device() >= 0, "x must be on CUDA");
+  cudaDeviceProp prop;
+  cudaGetDeviceProperties(&prop, x.get_device());
+  TORCH_CHECK(prop.major == 9, "group_gemm_mxfp8_k32 requires SM90");
+
+  torch::Tensor y;
+  if (output.has_value()) {
+    y = output.value();
+    TORCH_CHECK(y.is_cuda() && y.device() == x.device(), "output must be on same CUDA device");
+    TORCH_CHECK(y.is_contiguous(), "output must be contiguous");
+    TORCH_CHECK(y.scalar_type() == at::kBFloat16, "output must be bfloat16");
+    TORCH_CHECK(y.dim() == 2 && y.size(0) == total_tokens && y.size(1) == n,
+                "output shape must be [R, N]");
+  } else {
+    y = torch::empty({total_tokens, n}, x.options().dtype(torch::kBFloat16));
+  }
+  if (total_tokens == 0) {
+    return y;
+  }
+
+  int num_seq_per_group_avg = (num_group > 0) ? (total_tokens / num_group) : 0;
+  group_gemm_mxfp8_k32_async(
+      y.mutable_data_ptr(), x.const_data_ptr(), x_scale.const_data_ptr(), weight.const_data_ptr(),
+      weight_scale.const_data_ptr(), seqlens.const_data_ptr(), cu_seqlens.const_data_ptr(),
+      total_tokens, n, k, num_group, num_seq_per_group_avg, stream);
+  return y;
+}
+
 }  // namespace group_gemm_cp_async
 }  // namespace hpc
 
@@ -160,4 +237,10 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "(Tensor)");
   m.impl("group_gemm_fp8_scatter_cp_async", torch::kCUDA,
          &hpc::group_gemm_cp_async::group_gemm_fp8_scatter_entry);
+
+  m.def(
+      "group_gemm_mxfp8_k32(Tensor x, Tensor x_scale, Tensor weight, Tensor weight_scale, "
+      "Tensor seqlens, Tensor cu_seqlens, Tensor? output=None) -> (Tensor)");
+  m.impl("group_gemm_mxfp8_k32", torch::kCUDA,
+         &hpc::group_gemm_cp_async::group_gemm_mxfp8_k32_entry);
 }

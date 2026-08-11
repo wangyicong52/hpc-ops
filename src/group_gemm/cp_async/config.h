@@ -81,6 +81,17 @@ struct FP8GemmConfig {
   static constexpr int kShmSize = shm_xw > shm_y ? shm_xw : shm_y;
 };
 
+template <typename Tin_, typename Tout_, int kTileM_, int kTileN_, int kTileK_, int kStage_ = 2>
+struct MXFP8K32GemmConfig : public FP8GemmConfig<Tin_, Tout_, kTileM_, kTileN_, kTileK_, kStage_> {
+  using Base = FP8GemmConfig<Tin_, Tout_, kTileM_, kTileN_, kTileK_, kStage_>;
+  static constexpr int kWeightScaleStageBytes = kTileN_ * (kTileK_ / 32);
+  static constexpr int kWeightScaleBytes = kWeightScaleStageBytes * kStage_;
+  static constexpr int kMainloopShmSize =
+      Base::shm_xw + kWeightScaleBytes > Base::shm_y ? Base::shm_xw + kWeightScaleBytes
+                                                     : Base::shm_y;
+  static constexpr int kShmSize = kMainloopShmSize;
+};
+
 }  // namespace config
 }  // namespace group_gemm_cp_async
 }  // namespace hpc
