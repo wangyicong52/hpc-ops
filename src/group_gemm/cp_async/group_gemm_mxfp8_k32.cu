@@ -134,6 +134,8 @@ __global__ void __launch_bounds__(128, kMinBlocks)
     auto tAr = thr_mma.make_fragment_B(thr_mma.partition_B(sA));
     auto tCr = thr_mma.partition_fragment_C(gCT);
     auto tCr_mn = retile_fragment(tCr);
+    auto tCr_alt = make_tensor_like(tCr);
+    auto tCr_alt_mn = retile_fragment(tCr_alt);
     auto tDr = make_tensor_like(tCr);
     auto tDr_mn = retile_fragment(tDr);
     clear(tDr);
@@ -190,16 +192,7 @@ __global__ void __launch_bounds__(128, kMinBlocks)
       cp_async_wait<kStage - 1>();
       __syncthreads();
 
-#pragma unroll
-      for (int ik = 0; ik < size<2>(tBr); ++ik) {
-        tiled_mma.accumulate_ = GMMA::ScaleOut::Zero;
-        warpgroup_fence_operand(tCr);
-        warpgroup_arrive();
-        cute::gemm(tiled_mma, tBr(_, _, ik, ismem_read), tAr(_, _, ik, ismem_read), tCr);
-        warpgroup_commit_batch();
-        warpgroup_wait<0>();
-        warpgroup_fence_operand(tCr);
-
+      auto scale_add = [&](auto &tCr_scaled_mn, int ik) {
 #pragma unroll
         for (int frag_n = 0; frag_n < kFragN; ++frag_n) {
           const int group_row = itile_m * kTileM + get<1>(tI_mn(0, frag_n));
@@ -216,9 +209,54 @@ __global__ void __launch_bounds__(128, kMinBlocks)
                 WeightScaleShm[ismem_read * Config::kWeightScaleStageBytes +
                                local_output_row * kScaleGroupsPerTile + ik];
             tDr_mn(frag_m, frag_n) =
-                mxfp8::scale_accum(tCr_mn(frag_m, frag_n), a_code, b_code) +
+                mxfp8::scale_accum(tCr_scaled_mn(frag_m, frag_n), a_code, b_code) +
                 tDr_mn(frag_m, frag_n);
           }
+        }
+      };
+
+      if constexpr (kTileK == 128) {
+        tiled_mma.accumulate_ = GMMA::ScaleOut::Zero;
+        warpgroup_fence_operand(tCr);
+        warpgroup_arrive();
+        cute::gemm(tiled_mma, tBr(_, _, 0, ismem_read), tAr(_, _, 0, ismem_read), tCr);
+        warpgroup_commit_batch();
+
+#pragma unroll
+        for (int ik = 1; ik < size<2>(tBr); ++ik) {
+          auto &next_acc = (ik & 1) ? tCr_alt : tCr;
+          auto &prev_acc = (ik & 1) ? tCr : tCr_alt;
+          auto &prev_acc_mn = (ik & 1) ? tCr_mn : tCr_alt_mn;
+
+          tiled_mma.accumulate_ = GMMA::ScaleOut::Zero;
+          warpgroup_fence_operand(next_acc);
+          warpgroup_arrive();
+          cute::gemm(tiled_mma, tBr(_, _, ik, ismem_read), tAr(_, _, ik, ismem_read), next_acc);
+          warpgroup_commit_batch();
+          warpgroup_wait<1>();
+          warpgroup_fence_operand(prev_acc);
+          scale_add(prev_acc_mn, ik - 1);
+        }
+
+        warpgroup_wait<0>();
+        if constexpr (size<2>(tBr) % 2 == 0) {
+          warpgroup_fence_operand(tCr_alt);
+          scale_add(tCr_alt_mn, size<2>(tBr) - 1);
+        } else {
+          warpgroup_fence_operand(tCr);
+          scale_add(tCr_mn, size<2>(tBr) - 1);
+        }
+      } else {
+#pragma unroll
+        for (int ik = 0; ik < size<2>(tBr); ++ik) {
+          tiled_mma.accumulate_ = GMMA::ScaleOut::Zero;
+          warpgroup_fence_operand(tCr);
+          warpgroup_arrive();
+          cute::gemm(tiled_mma, tBr(_, _, ik, ismem_read), tAr(_, _, ik, ismem_read), tCr);
+          warpgroup_commit_batch();
+          warpgroup_wait<0>();
+          warpgroup_fence_operand(tCr);
+          scale_add(tCr_mn, ik);
         }
       }
       __syncthreads();
