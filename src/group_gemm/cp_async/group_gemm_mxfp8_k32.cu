@@ -409,7 +409,11 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
   };
 
   if (tile_k == 128) {
-    dispatch_m(Int<128>{}, Int<2>{});
+    if (num_seq_per_group_avg <= 64) {
+      dispatch_m(Int<128>{}, Int<3>{});
+    } else {
+      dispatch_m(Int<128>{}, Int<2>{});
+    }
   } else {
     dispatch_m(Int<64>{}, Int<3>{});
   }
