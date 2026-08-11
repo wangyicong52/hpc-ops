@@ -30,6 +30,7 @@ def known() -> list[str]:
 def _import_all():
     """Trigger registration side effects for all known modules."""
     from . import hpcops        # noqa: F401
+    from . import hpcops_pertensor  # noqa: F401
     from . import vllm          # noqa: F401
     from . import vllm_cutlass  # noqa: F401
     from . import sglang        # noqa: F401

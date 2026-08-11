@@ -52,11 +52,12 @@ MODEL_PRESETS = {
 MODELS = {name: ModelSpec(*shape) for name, shape in MODEL_PRESETS.items()}
 
 ALL_BACKENDS = [
-    "hpcops", "sglang", "vllm", "vllm_cutlass",
+    "hpcops", "hpcops_pertensor", "sglang", "vllm", "vllm_cutlass",
 ]
 
 DISPLAY = {
     "hpcops":       "HPC-Ops",
+    "hpcops_pertensor": "HPC-Ops PT",
     "sglang":       "SGLang",
     "vllm":         "vLLM Triton",
     "vllm_cutlass": "vLLM CUTLASS",
@@ -121,6 +122,8 @@ def required_roots(backend: str) -> list[str]:
     """Which source roots a backend needs."""
     if backend == "hpcops":
         return ["hpcops"]
+    if backend == "hpcops_pertensor":
+        return ["hpcops"]
     if backend in ("vllm", "vllm_cutlass"):
         return []
     if backend == "sglang":
@@ -160,7 +163,7 @@ def build_env(backend: str, roots: Roots, gpu_id: int) -> dict:
     pp_parts = []
     ld_parts = []
 
-    if backend == "hpcops":
+    if backend in ("hpcops", "hpcops_pertensor"):
         hpc_root = roots.hpcops
         build_libs = [str(p) for p in Path(hpc_root).glob("build/lib.*") if (p / "hpc").is_dir()]
         pp_parts.extend(build_libs)
