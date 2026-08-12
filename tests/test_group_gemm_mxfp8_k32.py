@@ -69,6 +69,59 @@ def assert_marlin_calibrated_close(out, ref):
     assert (1.0 - cosine.item()) <= MARLIN_CALIBRATED_ONE_MINUS_COSINE
 
 
+def test_mxfp8_k32_moe_routing_cache():
+    topk_ids = torch.tensor([[0, 2], [1, 0], [2, 3]], dtype=torch.int32, device="cuda")
+    cache = hpc.build_mxfp8_k32_moe_routing_cache(topk_ids, num_experts=4)
+
+    assert cache.routed_rows == 6
+    assert cache.num_experts == 4
+    assert torch.equal(cache.seqlens.cpu(), torch.tensor([2, 1, 2, 1], dtype=torch.int32))
+    assert torch.equal(cache.cu_seqlens.cpu(), torch.tensor([0, 2, 3, 5, 6], dtype=torch.int32))
+    expected_topk_pos = torch.tensor([[0, 3], [2, 1], [4, 5]], dtype=torch.int32)
+    assert torch.equal(cache.topk_pos.cpu(), expected_topk_pos)
+
+
+def test_fuse_moe_mxfp8_k32_candidate_matches_manual_chain():
+    num_tokens = 5
+    topk = 2
+    num_experts = 4
+    gen = torch.Generator(device="cuda").manual_seed(20260812)
+
+    hidden_q = torch.randn((num_tokens, 6144), dtype=torch.float16, device="cuda", generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    hidden_scale = torch.randint(120, 134, (num_tokens, 192), dtype=torch.uint8, device="cuda")
+    gate_w = torch.randn((num_experts, 384, 6144), dtype=torch.float16, device="cuda", generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    gate_ws = torch.randint(120, 134, (num_experts, 384, 192), dtype=torch.uint8, device="cuda")
+    down_w = torch.randn((num_experts, 6144, 192), dtype=torch.float16, device="cuda", generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    down_ws = torch.randint(120, 134, (num_experts, 6144, 6), dtype=torch.uint8, device="cuda")
+    topk_ids = torch.tensor([[0, 2], [1, 0], [2, 3], [3, 1], [0, 1]], dtype=torch.int32, device="cuda")
+    topk_weights = torch.softmax(
+        torch.randn((num_tokens, topk), dtype=torch.float32, device="cuda", generator=gen), dim=-1
+    )
+
+    cache = hpc.build_mxfp8_k32_moe_routing_cache(topk_ids, num_experts)
+    grouped_hidden = hidden_q.index_select(0, cache.token_order)
+    grouped_hidden_scale = hidden_scale.index_select(0, cache.token_order)
+    gate = hpc.group_gemm_mxfp8_k32_candidate(
+        grouped_hidden, grouped_hidden_scale, gate_w, gate_ws, cache.seqlens, cache.cu_seqlens
+    )
+    activated_q, activated_scale = hpc.swigluoai_mxfp8_k32_quant(gate)
+    down = hpc.group_gemm_mxfp8_k32_candidate(
+        activated_q, activated_scale, down_w, down_ws, cache.seqlens, cache.cu_seqlens
+    )
+    manual = hpc.reduce(down, cache.topk_pos, topk_weights)
+
+    out = hpc.fuse_moe_mxfp8_k32_candidate(
+        hidden_q, hidden_scale, gate_w, gate_ws, down_w, down_ws, cache, topk_weights
+    )
+    assert torch.equal(out.cpu().view(torch.int16), manual.cpu().view(torch.int16))
+
+
 @pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
 def test_group_gemm_mxfp8_k32_correctness(n, k):
     x, xs, w, ws, seqlens, cu = make_inputs(

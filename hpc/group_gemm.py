@@ -2,7 +2,8 @@
 
 import torch
 from torch import Tensor
-from typing import Tuple, Optional
+from dataclasses import dataclass as _dataclass
+from typing import Optional
 
 
 def reformat_x_scale(
@@ -225,6 +226,148 @@ def group_gemm_mxfp8_k32_candidate(
     return torch.ops.hpc.group_gemm_mxfp8_k32_candidate(
         x, x_scale, weight, weight_scale, seqlens, cu_seqlens, output
     )
+
+
+@_dataclass(frozen=True)
+class MXFP8K32MoeRoutingCache:
+    """Cached routing tensors for experimental MiniMax-M3 MXFP8 K32 MoE body."""
+
+    token_order: Tensor
+    topk_pos: Tensor
+    seqlens: Tensor
+    cu_seqlens: Tensor
+    routed_rows: int
+    num_experts: int
+
+
+def build_mxfp8_k32_moe_routing_cache(
+    topk_ids: Tensor,
+    num_experts: int,
+) -> MXFP8K32MoeRoutingCache:
+    """Build reusable routing/grouping tensors for experimental MXFP8 K32 MoE.
+
+    The cache groups routes by expert and maps grouped expert outputs back to
+    token/top-k order for `hpc.reduce`.
+    """
+    if topk_ids.dim() != 2:
+        raise ValueError("topk_ids must be a 2D tensor")
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("topk_ids must be int32 or int64")
+    if not topk_ids.is_cuda:
+        raise ValueError("topk_ids must be a CUDA tensor")
+    if num_experts <= 0:
+        raise ValueError("num_experts must be positive")
+    if topk_ids.numel() == 0:
+        raise ValueError("topk_ids must be non-empty")
+    if bool(torch.any(topk_ids < 0).item()) or bool(torch.any(topk_ids >= num_experts).item()):
+        raise ValueError("topk_ids contains expert id outside [0, num_experts)")
+
+    topk_ids = topk_ids.contiguous()
+    num_tokens, topk = topk_ids.shape
+    flat_experts = topk_ids.reshape(-1).to(torch.int64)
+    flat_route_indices_all = torch.arange(flat_experts.numel(), device=topk_ids.device, dtype=torch.int64)
+
+    grouped_route_indices = []
+    seqlens = []
+    for expert in range(num_experts):
+        expert_routes = flat_route_indices_all[flat_experts == expert]
+        seqlens.append(int(expert_routes.numel()))
+        if expert_routes.numel() > 0:
+            grouped_route_indices.append(expert_routes)
+
+    if grouped_route_indices:
+        route_indices = torch.cat(grouped_route_indices)
+    else:
+        route_indices = torch.empty((0,), device=topk_ids.device, dtype=torch.int64)
+    token_order = torch.div(route_indices, topk, rounding_mode="floor")
+
+    seqlens_t = torch.tensor(seqlens, dtype=torch.int32, device=topk_ids.device)
+    cu_seqlens = torch.cumsum(
+        torch.cat([torch.zeros(1, dtype=torch.int32, device=topk_ids.device), seqlens_t]), dim=0
+    ).to(torch.int32)
+
+    topk_pos_flat = torch.full((num_tokens * topk,), -1, dtype=torch.int32, device=topk_ids.device)
+    topk_pos_flat[route_indices] = torch.arange(route_indices.numel(), dtype=torch.int32, device=topk_ids.device)
+
+    return MXFP8K32MoeRoutingCache(
+        token_order=token_order.contiguous(),
+        topk_pos=topk_pos_flat.view_as(topk_ids).contiguous(),
+        seqlens=seqlens_t,
+        cu_seqlens=cu_seqlens,
+        routed_rows=int(route_indices.numel()),
+        num_experts=num_experts,
+    )
+
+
+def fuse_moe_mxfp8_k32_candidate(
+    hidden_q: Tensor,
+    hidden_scale: Tensor,
+    gate_up_weight: Tensor,
+    gate_up_weight_scale: Tensor,
+    down_weight: Tensor,
+    down_weight_scale: Tensor,
+    routing_cache: MXFP8K32MoeRoutingCache,
+    topk_weights: Tensor,
+    output: Optional[Tensor] = None,
+    grouped_hidden: Optional[Tensor] = None,
+    grouped_hidden_scale: Optional[Tensor] = None,
+    gate_output: Optional[Tensor] = None,
+    activated_output: Optional[Tensor] = None,
+    activated_scale: Optional[Tensor] = None,
+    down_output: Optional[Tensor] = None,
+    activation_clamp: float = 7.0,
+    alpha: float = 1.702,
+    beta: float = 1.0,
+) -> Tensor:
+    """Experimental MiniMax-M3 MXFP8 K32 full-MoE body.
+
+    This prototype expects pre-quantized hidden states and a reusable routing
+    cache. It intentionally does not replace production dispatch.
+    """
+    if hidden_q.dim() != 2 or hidden_scale.dim() != 2:
+        raise ValueError("hidden_q and hidden_scale must be 2D tensors")
+    if hidden_q.shape[0] != hidden_scale.shape[0]:
+        raise ValueError("hidden_q and hidden_scale must share the token dimension")
+    if topk_weights.shape != routing_cache.topk_pos.shape:
+        raise ValueError("topk_weights shape must match cached topk_pos")
+    if routing_cache.num_experts != gate_up_weight.shape[0] or routing_cache.num_experts != down_weight.shape[0]:
+        raise ValueError("routing cache expert count must match weights")
+
+    if grouped_hidden is None:
+        grouped_hidden = hidden_q.index_select(0, routing_cache.token_order)
+    else:
+        torch.index_select(hidden_q, 0, routing_cache.token_order, out=grouped_hidden)
+    if grouped_hidden_scale is None:
+        grouped_hidden_scale = hidden_scale.index_select(0, routing_cache.token_order)
+    else:
+        torch.index_select(hidden_scale, 0, routing_cache.token_order, out=grouped_hidden_scale)
+
+    gate_output = group_gemm_mxfp8_k32_candidate(
+        grouped_hidden,
+        grouped_hidden_scale,
+        gate_up_weight,
+        gate_up_weight_scale,
+        routing_cache.seqlens,
+        routing_cache.cu_seqlens,
+        output=gate_output,
+    )
+    activated_output, activated_scale = torch.ops.hpc.swigluoai_mxfp8_k32_quant(
+        gate_output, activated_output, activated_scale, activation_clamp, alpha, beta
+    )
+    down_output = group_gemm_mxfp8_k32_candidate(
+        activated_output,
+        activated_scale,
+        down_weight,
+        down_weight_scale,
+        routing_cache.seqlens,
+        routing_cache.cu_seqlens,
+        output=down_output,
+    )
+    reduced = torch.ops.hpc.reduce(down_output, routing_cache.topk_pos, topk_weights.contiguous(), None)
+    if output is not None:
+        output.copy_(reduced)
+        return output
+    return reduced
 
 
 def validate_mxfp8_k32_scale_codes(*scales: Tensor) -> None:

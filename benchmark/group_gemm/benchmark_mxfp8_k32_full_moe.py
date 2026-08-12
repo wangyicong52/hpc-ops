@@ -241,6 +241,8 @@ def main():
                 exact = exact_full_reference(
                     hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
                 )
+                hidden_q_api, hidden_scale_api = quant_mxfp8_k32(hidden)
+                routing_cache = hpc.build_mxfp8_k32_moe_routing_cache(topk_ids, args.experts)
                 prepared_hpc = prepare_hpc_body_inputs(
                     hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
                 )
@@ -289,6 +291,16 @@ def main():
                         use_hpc_reduce=True,
                         topk_pos=prepared_hpc["topk_pos"],
                     ),
+                    "hpc_api_body": hpc.fuse_moe_mxfp8_k32_candidate(
+                        hidden_q_api,
+                        hidden_scale_api,
+                        w13,
+                        s13,
+                        w2,
+                        s2,
+                        routing_cache,
+                        topk_weights,
+                    ),
                     "hpc_full": hpc_full_candidate(
                         hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
                     ),
@@ -300,6 +312,13 @@ def main():
                 reduce_out_tmp = torch.empty(
                     (m, args.hidden), dtype=torch.float32, device=hidden.device
                 )
+                api_grouped_hidden = torch.empty_like(prepared_hpc["grouped_hidden_q"])
+                api_grouped_hidden_scale = torch.empty_like(prepared_hpc["grouped_hidden_scale"])
+                api_gate = torch.empty_like(prepared_hpc["gate_out"])
+                api_activated = torch.empty_like(prepared_hpc["activated_q"])
+                api_activated_scale = torch.empty_like(prepared_hpc["activated_scale"])
+                api_down = torch.empty_like(prepared_hpc["routed_down"])
+                api_output = torch.empty((m, args.hidden), dtype=torch.bfloat16, device=hidden.device)
                 variants = {
                     "marlin_full": lambda: run_marlin_full(
                         marlin_runtime, marlin_weights, hidden, topk_ids, topk_weights
@@ -340,6 +359,23 @@ def main():
                         use_fused_activation_quant=True,
                         use_hpc_reduce=True,
                         topk_pos=prepared_hpc["topk_pos"],
+                    ),
+                    "hpc_api_body": lambda: hpc.fuse_moe_mxfp8_k32_candidate(
+                        hidden_q_api,
+                        hidden_scale_api,
+                        w13,
+                        s13,
+                        w2,
+                        s2,
+                        routing_cache,
+                        topk_weights,
+                        output=api_output,
+                        grouped_hidden=api_grouped_hidden,
+                        grouped_hidden_scale=api_grouped_hidden_scale,
+                        gate_output=api_gate,
+                        activated_output=api_activated,
+                        activated_scale=api_activated_scale,
+                        down_output=api_down,
                     ),
                     "hpc_full": lambda: hpc_full_candidate(
                         hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
