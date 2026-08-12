@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -45,6 +47,14 @@ THRESHOLD_METRICS = [
 ]
 
 
+def sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def parse_csv_ints(raw: str) -> list[int]:
     values = [int(x) for x in raw.replace(",", " ").split() if x]
     if not values:
@@ -85,6 +95,31 @@ def quant_mxfp8_k32(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = torch.exp2(exponent)
     q = (blocked / scale[..., None]).view(m, k).to(FP8)
     return q, scale_byte
+
+
+def apply_stress_hidden(hidden: torch.Tensor, seed: int) -> torch.Tensor:
+    """Apply deterministic K32 scale stress while preserving per-row RMS."""
+    if hidden.shape[1] % 32 != 0:
+        raise ValueError(f"hidden dim must be divisible by 32, got {hidden.shape[1]}")
+    gen = torch.Generator(device=hidden.device).manual_seed(seed)
+    x = hidden.float()
+    original_rms = x.square().mean(dim=1, keepdim=True).sqrt().clamp_min(torch.finfo(torch.float32).tiny)
+
+    blocked = x.view(x.shape[0], x.shape[1] // 32, 32)
+    exponents = torch.randint(-4, 5, blocked.shape[:2], dtype=torch.int32, device=hidden.device, generator=gen)
+    blocked.mul_(torch.exp2(exponents.float())[..., None])
+
+    signs = torch.where(
+        torch.arange(32, device=hidden.device) % 2 == 0,
+        torch.ones((), device=hidden.device),
+        -torch.ones((), device=hidden.device),
+    )
+    blocked[:, 1::2, :].mul_(signs)
+
+    stressed = blocked.reshape_as(x)
+    stressed_rms = stressed.square().mean(dim=1, keepdim=True).sqrt().clamp_min(torch.finfo(torch.float32).tiny)
+    stressed = stressed * (original_rms / stressed_rms)
+    return stressed.to(torch.bfloat16)
 
 
 def load_slice(path: str, experts: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -296,6 +331,7 @@ class MarlinRuntime:
     marlin_moe_intermediate_size: Any
     prepare_mxfp8_moe_layer_for_marlin: Any
     scalar_types: Any
+    runtime_metadata: dict[str, Any]
 
 
 def load_marlin_runtime() -> MarlinRuntime:
@@ -315,6 +351,14 @@ def load_marlin_runtime() -> MarlinRuntime:
             "Failed to import vLLM Marlin MoE runtime. Install a vLLM build that provides "
             "prepare_mxfp8_moe_layer_for_marlin and fused_marlin_moe before running calibration."
         ) from exc
+    runtime_metadata = {
+        "fused_marlin_moe_file": inspect.getsourcefile(fused_marlin_moe),
+        "prepare_mxfp8_moe_layer_for_marlin_file": inspect.getsourcefile(
+            prepare_mxfp8_moe_layer_for_marlin
+        ),
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
+    }
     return MarlinRuntime(
         MoEActivation=MoEActivation,
         fused_marlin_moe=fused_marlin_moe,
@@ -322,6 +366,7 @@ def load_marlin_runtime() -> MarlinRuntime:
         marlin_moe_intermediate_size=marlin_moe_intermediate_size,
         prepare_mxfp8_moe_layer_for_marlin=prepare_mxfp8_moe_layer_for_marlin,
         scalar_types=scalar_types,
+        runtime_metadata=runtime_metadata,
     )
 
 
@@ -517,6 +562,8 @@ def build_thresholds(
     calibration_seeds: list[int],
     stress_seed: int | None,
     repo_root: Path,
+    weights_sha256: str,
+    runtime_metadata: dict[str, Any],
 ) -> dict[str, Any]:
     rows = [row for row in rows if row["calibration_seed"]]
     thresholds: dict[str, dict[str, float | int]] = {}
@@ -536,6 +583,8 @@ def build_thresholds(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_commit": current_commit(repo_root),
         "script": str((repo_root / "benchmark/group_gemm/calibrate_mxfp8_marlin.py").relative_to(repo_root)),
+        "weights_sha256": weights_sha256,
+        "runtime": runtime_metadata,
         "calibration_seeds": calibration_seeds,
         "stress_seed": stress_seed,
         "thresholds": thresholds,
@@ -572,6 +621,8 @@ def main() -> None:
     print("device", torch.cuda.get_device_name(0), flush=True)
     print("hpc", getattr(hpc, "__file__", "?"), flush=True)
     print("built", getattr(hpc, "__built_json__", "?"), flush=True)
+    weights_sha256 = sha256_file(args.weights)
+    print("weights_sha256", weights_sha256, flush=True)
 
     model_batches = parse_csv_ints(args.model_batches)
     routings = parse_csv_strings(args.routings)
@@ -608,6 +659,9 @@ def main() -> None:
                             )
                             / 10
                         )
+                        stress_case = args.stress_seed is not None and sample_seed == args.stress_seed
+                        if stress_case:
+                            hidden = apply_stress_hidden(hidden, sample_seed + m)
                         topk_ids, topk_weights = make_topk(
                             m,
                             args.experts,
@@ -630,8 +684,11 @@ def main() -> None:
                             "routing": routing,
                             "seed": sample_seed,
                             "calibration_seed": calibration_seed,
+                            "stress_case": stress_case,
                             "hidden_seed": hidden_seed,
                             "routing_seed": routing_seed,
+                            "source_commit": current_commit(repo_root),
+                            "weights_sha256": weights_sha256,
                             "experts": args.experts,
                             "topk": args.topk,
                             "hidden": args.hidden,
@@ -653,7 +710,7 @@ def main() -> None:
                         print(encoded, flush=True)
 
     if args.thresholds_out:
-        payload = build_thresholds(rows, seeds, args.stress_seed, repo_root)
+        payload = build_thresholds(rows, seeds, args.stress_seed, repo_root, weights_sha256, marlin_runtime.runtime_metadata)
         with open(args.thresholds_out, "w") as f:
             json.dump(payload, f, indent=2, sort_keys=True)
             f.write("\n")
