@@ -220,11 +220,19 @@ __global__ void __launch_bounds__(128, kMinBlocks)
     auto pred_c = make_tensor<bool>(shape(tIC));
 #pragma unroll
     for (int i = 0; i < size(tIA); ++i) {
-      pred_a(i) = itile_m * kTileM + get<0>(tIA(i)) < group_m;
+      if constexpr (kApproxScale) {
+        pred_a(i) = get<0>(tIA(i)) < kTileM && itile_m * kTileM + get<0>(tIA(i)) < group_m;
+      } else {
+        pred_a(i) = itile_m * kTileM + get<0>(tIA(i)) < group_m;
+      }
     }
 #pragma unroll
     for (int i = 0; i < size(tIC); ++i) {
-      pred_c(i) = itile_m * kTileM + get<1>(tIC(i)) < group_m;
+      if constexpr (kApproxScale) {
+        pred_c(i) = get<1>(tIC(i)) < kTileM && itile_m * kTileM + get<1>(tIC(i)) < group_m;
+      } else {
+        pred_c(i) = itile_m * kTileM + get<1>(tIC(i)) < group_m;
+      }
     }
 
     int itile_to_read = 0;
@@ -421,6 +429,13 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
       launch(Int<16>{}, tile_k_tag, stage_tag);
     }
   };
+
+  if constexpr (kApproxScale) {
+    if (n == 6144 && k == 192 && m == 64 && num_group == 128) {
+      launch(Int<8>{}, Int<64>{}, Int<3>{});
+      return;
+    }
+  }
 
   if (tile_k == 128) {
     if (num_seq_per_group_avg <= 64) {

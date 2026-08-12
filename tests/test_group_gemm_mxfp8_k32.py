@@ -95,6 +95,18 @@ def test_group_gemm_mxfp8_k32_candidate_marlin_calibrated_tolerance(n, k):
     assert_marlin_calibrated_close(out, ref)
 
 
+def test_group_gemm_mxfp8_k32_candidate_down_m16_bm8_boundaries():
+    seqlens_list = [0, 1, 7, 8, 9, 15, 16, 8] + [0] * 120
+    assert sum(seqlens_list) == 64
+    x, xs, w, ws, seqlens, cu = make_inputs(
+        num_group=128, n=6144, k=192, seqlens_list=seqlens_list, seed=20260812
+    )
+    hpc.validate_mxfp8_k32_scale_codes(xs, ws)
+    out = hpc.group_gemm_mxfp8_k32_candidate(x, xs, w, ws, seqlens, cu)
+    ref = ref_group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    assert_marlin_calibrated_close(out, ref)
+
+
 def test_group_gemm_mxfp8_k32_k192_six_scale_groups():
     x, xs, w, ws, seqlens, cu = make_inputs(
         num_group=2, n=6144, k=192, seqlens_list=[2, 2], seed=123
