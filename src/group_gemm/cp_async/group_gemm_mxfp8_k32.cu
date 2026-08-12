@@ -397,7 +397,7 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
   const int tile_k = (k % 128 == 0) ? 128 : 64;
   cutlass::FastDivmod flat_divider(n / kTileN);
 
-  auto launch = [&](auto tile_m_tag, auto tile_k_tag, auto stage_tag) {
+  auto launch = [&](auto tile_m_tag, auto tile_k_tag, auto stage_tag, int grid_ctas = 0) {
     constexpr int kTileM = decltype(tile_m_tag)::value;
     constexpr int kTileK = decltype(tile_k_tag)::value;
     constexpr int kStage = decltype(stage_tag)::value;
@@ -408,7 +408,8 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
     auto kernel = kernels::group_gemm_mxfp8_k32_kernel<GemmConfig, kMinBlocks, kApproxScale>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     constexpr int kGridMul = grid_multiplier(kTileM);
-    kernel<<<get_sm_count() * kGridMul, 128, shm_size, stream>>>(
+    const int grid_x = grid_ctas > 0 ? grid_ctas : get_sm_count() * kGridMul;
+    kernel<<<grid_x, 128, shm_size, stream>>>(
         y_ptr, x_ptr, static_cast<const uint8_t *>(x_scale_ptr), w_ptr,
         static_cast<const uint8_t *>(w_scale_ptr), static_cast<const int *>(seqlens_ptr),
         static_cast<const int *>(cu_seqlens_ptr), m, n, k, num_group, flat_divider);
@@ -431,6 +432,10 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
   };
 
   if constexpr (kApproxScale) {
+    if (n == 384 && k == 6144 && m == 64 && num_group == 128) {
+      launch(Int<16>{}, Int<128>{}, Int<3>{}, 384);
+      return;
+    }
     if (n == 6144 && k == 192 && m == 64 && num_group == 128) {
       launch(Int<8>{}, Int<64>{}, Int<3>{});
       return;
