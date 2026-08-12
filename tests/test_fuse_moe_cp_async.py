@@ -112,6 +112,19 @@ def naive_reduce(x_bf16, topk_pos, topk_scale, shared_output=None):
     return y_bf16
 
 
+def test_reduce_with_output():
+    x_bf16 = torch.randn((6, 64), dtype=torch.bfloat16, device="cuda")
+    topk_pos = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32, device="cuda")
+    topk_scale = torch.softmax(torch.randn((3, 2), dtype=torch.float32, device="cuda"), dim=-1)
+    output = torch.empty((3, 64), dtype=torch.bfloat16, device="cuda")
+
+    ret = hpc.reduce(x_bf16, topk_pos, topk_scale, output=output)
+    ref = naive_reduce(x_bf16, topk_pos, topk_scale)
+
+    assert ret.data_ptr() == output.data_ptr()
+    torch.testing.assert_close(output.float(), ref.float(), rtol=1e-2, atol=1e-2)
+
+
 def naive_fuse_moe_pertensor_fp8(
     x,
     gate_up_weight,

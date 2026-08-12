@@ -73,7 +73,8 @@ count_and_gather_entry(const torch::Tensor &x, const torch::Tensor &topk_ids,
 
 torch::Tensor reduce_entry(const torch::Tensor &x, const torch::Tensor &topk_pos,
                            const torch::Tensor &topk_scale,
-                           const std::optional<torch::Tensor> &shared_output) {
+                           const std::optional<torch::Tensor> &shared_output,
+                           const std::optional<torch::Tensor> &output) {
   auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
   TORCH_CHECK(x.device().is_cuda(), "x tensor must be cuda");
   TORCH_CHECK(topk_pos.device().is_cuda(), "topk_pos tensor must be cuda");
@@ -105,8 +106,18 @@ torch::Tensor reduce_entry(const torch::Tensor &x, const torch::Tensor &topk_pos
   int num_topk = topk_pos.size(1);
   TORCH_CHECK(num_topk <= 128, "num_topk must less than or equal to 128");
 
-  auto options = x.options();
-  torch::Tensor y = torch::empty({num_seq, hidden_size}, options.dtype(torch::kBFloat16));
+  torch::Tensor y;
+  if (output.has_value()) {
+    y = output.value();
+    TORCH_CHECK(y.device().is_cuda(), "output tensor must be cuda");
+    TORCH_CHECK(y.is_contiguous(), "output tensor must be contiguous");
+    TORCH_CHECK(y.dtype() == torch::kBFloat16, "output tensor dtype must be bfloat16");
+    TORCH_CHECK(y.size(0) == num_seq && y.size(1) == hidden_size,
+                "output tensor shape must be [num_seq, hidden_size]");
+  } else {
+    auto options = x.options();
+    y = torch::empty({num_seq, hidden_size}, options.dtype(torch::kBFloat16));
+  }
 
   const auto *x_ptr = x.const_data_ptr();
   const auto *topk_pos_ptr = topk_pos.const_data_ptr();
@@ -650,7 +661,7 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
   m.impl("count_and_gather", torch::kCUDA, &hpc::fuse_moe::count_and_gather_entry);
 
   m.def(
-      "reduce(Tensor x, Tensor topk_pos, Tensor topk_scale, Tensor ? shared_output"
+      "reduce(Tensor x, Tensor topk_pos, Tensor topk_scale, Tensor? shared_output=None, Tensor? output=None"
       ") -> (Tensor)");
   m.impl("reduce", torch::kCUDA, &hpc::fuse_moe::reduce_entry);
 

@@ -90,6 +90,7 @@ def reduce(
     topk_pos: Tensor,
     topk_scale: Tensor,
     shared_output: Tensor = None,
+    output: Tensor = None,
 ) -> Tensor:
     """reduce token based on expert assignments for MoE layers.
 
@@ -127,7 +128,7 @@ def reduce(
         - For best performance, hidden_size should be a multiple of 32
         - topk_pos values must be in range [0, total_num_seq-1]
     """
-    return torch.ops.hpc.reduce(x, topk_pos, topk_scale, shared_output)
+    return torch.ops.hpc.reduce(x, topk_pos, topk_scale, shared_output, output)
 
 
 _CP_ASYNC_N_TP_MAX = 512
@@ -283,8 +284,10 @@ def count_and_gather_fake(
 
 
 @torch.library.register_fake("hpc::reduce")
-def reduce_fake(x, topk_pos, topk_scale, shared_output):
-    return torch.empty((topk_pos.shape[0], x.shape[1]), dtype=torch.bfloat16)
+def reduce_fake(x, topk_pos, topk_scale, shared_output=None, output=None):
+    if output is not None:
+        return output
+    return torch.empty((topk_pos.shape[0], x.shape[1]), dtype=torch.bfloat16, device=x.device)
 
 
 @torch.library.register_fake("hpc::fuse_moe")

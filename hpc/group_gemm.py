@@ -232,6 +232,7 @@ def group_gemm_mxfp8_k32_candidate(
 class MXFP8K32MoeRoutingCache:
     """Cached routing tensors for experimental MiniMax-M3 MXFP8 K32 MoE body."""
 
+    row_indices: Tensor
     token_order: Tensor
     topk_pos: Tensor
     seqlens: Tensor
@@ -262,39 +263,17 @@ def build_mxfp8_k32_moe_routing_cache(
     if bool(torch.any(topk_ids < 0).item()) or bool(torch.any(topk_ids >= num_experts).item()):
         raise ValueError("topk_ids contains expert id outside [0, num_experts)")
 
-    topk_ids = topk_ids.contiguous()
-    num_tokens, topk = topk_ids.shape
-    flat_experts = topk_ids.reshape(-1).to(torch.int64)
-    flat_route_indices_all = torch.arange(flat_experts.numel(), device=topk_ids.device, dtype=torch.int64)
-
-    grouped_route_indices = []
-    seqlens = []
-    for expert in range(num_experts):
-        expert_routes = flat_route_indices_all[flat_experts == expert]
-        seqlens.append(int(expert_routes.numel()))
-        if expert_routes.numel() > 0:
-            grouped_route_indices.append(expert_routes)
-
-    if grouped_route_indices:
-        route_indices = torch.cat(grouped_route_indices)
-    else:
-        route_indices = torch.empty((0,), device=topk_ids.device, dtype=torch.int64)
-    token_order = torch.div(route_indices, topk, rounding_mode="floor")
-
-    seqlens_t = torch.tensor(seqlens, dtype=torch.int32, device=topk_ids.device)
-    cu_seqlens = torch.cumsum(
-        torch.cat([torch.zeros(1, dtype=torch.int32, device=topk_ids.device), seqlens_t]), dim=0
-    ).to(torch.int32)
-
-    topk_pos_flat = torch.full((num_tokens * topk,), -1, dtype=torch.int32, device=topk_ids.device)
-    topk_pos_flat[route_indices] = torch.arange(route_indices.numel(), dtype=torch.int32, device=topk_ids.device)
+    row_indices, topk_pos, seqlens_t, cu_seqlens = torch.ops.hpc.build_mxfp8_k32_moe_routing_cache(
+        topk_ids.to(torch.int32).contiguous(), num_experts
+    )
 
     return MXFP8K32MoeRoutingCache(
-        token_order=token_order.contiguous(),
-        topk_pos=topk_pos_flat.view_as(topk_ids).contiguous(),
+        row_indices=row_indices,
+        token_order=row_indices.to(torch.int64),
+        topk_pos=topk_pos,
         seqlens=seqlens_t,
         cu_seqlens=cu_seqlens,
-        routed_rows=int(route_indices.numel()),
+        routed_rows=int(row_indices.numel()),
         num_experts=num_experts,
     )
 
@@ -333,41 +312,29 @@ def fuse_moe_mxfp8_k32_candidate(
     if routing_cache.num_experts != gate_up_weight.shape[0] or routing_cache.num_experts != down_weight.shape[0]:
         raise ValueError("routing cache expert count must match weights")
 
-    if grouped_hidden is None:
-        grouped_hidden = hidden_q.index_select(0, routing_cache.token_order)
-    else:
-        torch.index_select(hidden_q, 0, routing_cache.token_order, out=grouped_hidden)
-    if grouped_hidden_scale is None:
-        grouped_hidden_scale = hidden_scale.index_select(0, routing_cache.token_order)
-    else:
-        torch.index_select(hidden_scale, 0, routing_cache.token_order, out=grouped_hidden_scale)
-
-    gate_output = group_gemm_mxfp8_k32_candidate(
-        grouped_hidden,
-        grouped_hidden_scale,
+    return torch.ops.hpc.fuse_moe_mxfp8_k32_candidate(
+        hidden_q,
+        hidden_scale,
         gate_up_weight,
         gate_up_weight_scale,
-        routing_cache.seqlens,
-        routing_cache.cu_seqlens,
-        output=gate_output,
-    )
-    activated_output, activated_scale = torch.ops.hpc.swigluoai_mxfp8_k32_quant(
-        gate_output, activated_output, activated_scale, activation_clamp, alpha, beta
-    )
-    down_output = group_gemm_mxfp8_k32_candidate(
-        activated_output,
-        activated_scale,
         down_weight,
         down_weight_scale,
+        routing_cache.row_indices,
+        routing_cache.topk_pos,
         routing_cache.seqlens,
         routing_cache.cu_seqlens,
-        output=down_output,
+        topk_weights.contiguous(),
+        output,
+        grouped_hidden,
+        grouped_hidden_scale,
+        gate_output,
+        activated_output,
+        activated_scale,
+        down_output,
+        activation_clamp,
+        alpha,
+        beta,
     )
-    reduced = torch.ops.hpc.reduce(down_output, routing_cache.topk_pos, topk_weights.contiguous(), None)
-    if output is not None:
-        output.copy_(reduced)
-        return output
-    return reduced
 
 
 def validate_mxfp8_k32_scale_codes(*scales: Tensor) -> None:
@@ -441,3 +408,43 @@ def group_gemm_mxfp8_k32_candidate_fake(
     if output is not None:
         return output
     return torch.empty((x.shape[0], weight.shape[1]), dtype=torch.bfloat16, device=x.device)
+
+
+@torch.library.register_fake("hpc::build_mxfp8_k32_moe_routing_cache")
+def build_mxfp8_k32_moe_routing_cache_fake(topk_ids, num_experts):
+    total = topk_ids.numel()
+    return (
+        torch.empty((total,), dtype=torch.int32, device=topk_ids.device),
+        torch.empty_like(topk_ids, dtype=torch.int32),
+        torch.empty((num_experts,), dtype=torch.int32, device=topk_ids.device),
+        torch.empty((num_experts + 1,), dtype=torch.int32, device=topk_ids.device),
+    )
+
+
+@torch.library.register_fake("hpc::fuse_moe_mxfp8_k32_candidate")
+def fuse_moe_mxfp8_k32_candidate_fake(
+    hidden_q,
+    hidden_scale,
+    gate_up_weight,
+    gate_up_weight_scale,
+    down_weight,
+    down_weight_scale,
+    row_indices,
+    topk_pos,
+    seqlens,
+    cu_seqlens,
+    topk_weights,
+    output=None,
+    grouped_hidden=None,
+    grouped_hidden_scale=None,
+    gate_output=None,
+    activated_output=None,
+    activated_scale=None,
+    down_output=None,
+    activation_clamp=7.0,
+    alpha=1.702,
+    beta=1.0,
+):
+    if output is not None:
+        return output
+    return torch.empty((hidden_q.shape[0], down_weight.shape[1]), dtype=torch.bfloat16, device=hidden_q.device)
