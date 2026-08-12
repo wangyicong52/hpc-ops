@@ -439,10 +439,16 @@ def run_marlin_full(
 
 
 def _quantile(values: torch.Tensor, q: float) -> float:
-    if values.numel() == 0:
+    values = values.reshape(-1)
+    n = values.numel()
+    if n == 0:
         return 0.0
-    if values.numel() == 1:
+    if n == 1:
         return float(values.item())
+    if q >= 0.90:
+        rank = min(n - 1, max(0, int(math.ceil(q * n)) - 1))
+        tail = n - rank
+        return float(torch.topk(values, tail, largest=True).values.min().item())
     return float(torch.quantile(values, q).item())
 
 
