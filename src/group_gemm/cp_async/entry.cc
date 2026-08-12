@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Tencent.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_runtime_api.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -418,7 +419,7 @@ torch::Tensor fuse_moe_mxfp8_k32_candidate_entry(
   return output_tensor;
 }
 
-torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_entry(
+torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_impl(
     const torch::Tensor &hidden, const torch::Tensor &gate_up_weight,
     const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
     const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
@@ -557,6 +558,8 @@ torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_entry(
                   output_tensor.scalar_type() == at::kBFloat16,
               "bf16 buffers must be bfloat16");
 
+  C10_CUDA_CHECK(cudaMemsetAsync(seqlens_tensor.mutable_data_ptr(), 0,
+                                 num_experts * sizeof(int), stream));
   const int num_seq_per_group_avg = total_routed / num_experts;
   hpc::fuse_moe_cp_async::count_and_build_indices_async(
       topk_ids.const_data_ptr(), row_indices_tensor.mutable_data_ptr(),
@@ -597,6 +600,49 @@ torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_entry(
                               nullptr, total_routed, num_tokens, hidden_dim, num_topk, false,
                               stream);
   return output_tensor;
+}
+
+torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_entry(
+    const torch::Tensor &hidden, const torch::Tensor &gate_up_weight,
+    const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
+    const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
+    const torch::Tensor &topk_weights, std::optional<torch::Tensor> output,
+    std::optional<torch::Tensor> row_indices, std::optional<torch::Tensor> topk_pos,
+    std::optional<torch::Tensor> seqlens, std::optional<torch::Tensor> cu_seqlens,
+    std::optional<torch::Tensor> grouped_hidden, std::optional<torch::Tensor> grouped_hidden_scale,
+    std::optional<torch::Tensor> gate_output, std::optional<torch::Tensor> activated_output,
+    std::optional<torch::Tensor> activated_scale, std::optional<torch::Tensor> down_output,
+    double activation_clamp, double alpha, double beta) {
+  TORCH_CHECK(
+      !output.has_value() && !row_indices.has_value() && !topk_pos.has_value() &&
+          !seqlens.has_value() && !cu_seqlens.has_value() && !grouped_hidden.has_value() &&
+          !grouped_hidden_scale.has_value() && !gate_output.has_value() &&
+          !activated_output.has_value() && !activated_scale.has_value() && !down_output.has_value(),
+      "fuse_moe_mxfp8_k32_bf16_candidate is functional; use "
+      "fuse_moe_mxfp8_k32_bf16_candidate_out for supplied output or workspaces");
+  return fuse_moe_mxfp8_k32_bf16_candidate_impl(
+      hidden, gate_up_weight, gate_up_weight_scale, down_weight, down_weight_scale, topk_ids,
+      topk_weights, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+      std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+      activation_clamp, alpha, beta);
+}
+
+void fuse_moe_mxfp8_k32_bf16_candidate_out_entry(
+    const torch::Tensor &hidden, const torch::Tensor &gate_up_weight,
+    const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
+    const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
+    const torch::Tensor &topk_weights, const torch::Tensor &output,
+    std::optional<torch::Tensor> row_indices, std::optional<torch::Tensor> topk_pos,
+    std::optional<torch::Tensor> seqlens, std::optional<torch::Tensor> cu_seqlens,
+    std::optional<torch::Tensor> grouped_hidden, std::optional<torch::Tensor> grouped_hidden_scale,
+    std::optional<torch::Tensor> gate_output, std::optional<torch::Tensor> activated_output,
+    std::optional<torch::Tensor> activated_scale, std::optional<torch::Tensor> down_output,
+    double activation_clamp, double alpha, double beta) {
+  (void)fuse_moe_mxfp8_k32_bf16_candidate_impl(
+      hidden, gate_up_weight, gate_up_weight_scale, down_weight, down_weight_scale, topk_ids,
+      topk_weights, output, row_indices, topk_pos, seqlens, cu_seqlens, grouped_hidden,
+      grouped_hidden_scale, gate_output, activated_output, activated_scale, down_output,
+      activation_clamp, alpha, beta);
 }
 
 }  // namespace group_gemm_cp_async
@@ -657,4 +703,15 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "float activation_clamp=7., float alpha=1.702, float beta=1.) -> (Tensor)");
   m.impl("fuse_moe_mxfp8_k32_bf16_candidate", torch::kCUDA,
          &hpc::group_gemm_cp_async::fuse_moe_mxfp8_k32_bf16_candidate_entry);
+
+  m.def(
+      "fuse_moe_mxfp8_k32_bf16_candidate_out(Tensor hidden, Tensor gate_up_weight, Tensor "
+      "gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor(a!) output, Tensor(a!)? row_indices=None, Tensor(a!)? "
+      "topk_pos=None, Tensor(a!)? seqlens=None, Tensor(a!)? cu_seqlens=None, Tensor(a!)? "
+      "grouped_hidden=None, Tensor(a!)? grouped_hidden_scale=None, Tensor(a!)? gate_output=None, "
+      "Tensor(a!)? activated_output=None, Tensor(a!)? activated_scale=None, Tensor(a!)? "
+      "down_output=None, float activation_clamp=7., float alpha=1.702, float beta=1.) -> ()");
+  m.impl("fuse_moe_mxfp8_k32_bf16_candidate_out", torch::kCUDA,
+         &hpc::group_gemm_cp_async::fuse_moe_mxfp8_k32_bf16_candidate_out_entry);
 }

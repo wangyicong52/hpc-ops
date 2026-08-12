@@ -360,15 +360,61 @@ def fuse_moe_mxfp8_k32_bf16_candidate(
     alpha: float = 1.702,
     beta: float = 1.0,
 ) -> Tensor:
-    """Experimental MiniMax-M3 MXFP8 K32 full-MoE path from BF16 hidden states."""
+    """Experimental MiniMax-M3 MXFP8 K32 full-MoE path from BF16 hidden states.
+
+    Inputs must already be contiguous, with int32 top-k IDs and float32 top-k
+    weights. The hot path does not perform implicit copies or casts.
+    """
+    workspaces = (
+        row_indices,
+        topk_pos,
+        seqlens,
+        cu_seqlens,
+        grouped_hidden,
+        grouped_hidden_scale,
+        gate_output,
+        activated_output,
+        activated_scale,
+        down_output,
+    )
+    if output is not None or any(tensor is not None for tensor in workspaces):
+        if output is None:
+            output = torch.empty(
+                (hidden.shape[0], down_weight.shape[1]),
+                dtype=torch.bfloat16,
+                device=hidden.device,
+            )
+        return fuse_moe_mxfp8_k32_bf16_candidate_out(
+            hidden,
+            gate_up_weight,
+            gate_up_weight_scale,
+            down_weight,
+            down_weight_scale,
+            topk_ids,
+            topk_weights,
+            output,
+            row_indices,
+            topk_pos,
+            seqlens,
+            cu_seqlens,
+            grouped_hidden,
+            grouped_hidden_scale,
+            gate_output,
+            activated_output,
+            activated_scale,
+            down_output,
+            activation_clamp,
+            alpha,
+            beta,
+        )
     return torch.ops.hpc.fuse_moe_mxfp8_k32_bf16_candidate(
-        hidden.contiguous(),
+        hidden,
         gate_up_weight,
         gate_up_weight_scale,
         down_weight,
         down_weight_scale,
-        topk_ids.to(torch.int32).contiguous(),
-        topk_weights.float().contiguous(),
+        topk_ids,
+        topk_weights,
         output,
         row_indices,
         topk_pos,
@@ -384,6 +430,56 @@ def fuse_moe_mxfp8_k32_bf16_candidate(
         alpha,
         beta,
     )
+
+
+def fuse_moe_mxfp8_k32_bf16_candidate_out(
+    hidden: Tensor,
+    gate_up_weight: Tensor,
+    gate_up_weight_scale: Tensor,
+    down_weight: Tensor,
+    down_weight_scale: Tensor,
+    topk_ids: Tensor,
+    topk_weights: Tensor,
+    output: Tensor,
+    row_indices: Optional[Tensor] = None,
+    topk_pos: Optional[Tensor] = None,
+    seqlens: Optional[Tensor] = None,
+    cu_seqlens: Optional[Tensor] = None,
+    grouped_hidden: Optional[Tensor] = None,
+    grouped_hidden_scale: Optional[Tensor] = None,
+    gate_output: Optional[Tensor] = None,
+    activated_output: Optional[Tensor] = None,
+    activated_scale: Optional[Tensor] = None,
+    down_output: Optional[Tensor] = None,
+    activation_clamp: float = 7.0,
+    alpha: float = 1.702,
+    beta: float = 1.0,
+) -> Tensor:
+    """Mutation-aware out-variant of the MiniMax-M3 BF16 full-MoE path."""
+    torch.ops.hpc.fuse_moe_mxfp8_k32_bf16_candidate_out(
+        hidden,
+        gate_up_weight,
+        gate_up_weight_scale,
+        down_weight,
+        down_weight_scale,
+        topk_ids,
+        topk_weights,
+        output,
+        row_indices,
+        topk_pos,
+        seqlens,
+        cu_seqlens,
+        grouped_hidden,
+        grouped_hidden_scale,
+        gate_output,
+        activated_output,
+        activated_scale,
+        down_output,
+        activation_clamp,
+        alpha,
+        beta,
+    )
+    return output
 
 
 def validate_mxfp8_k32_scale_codes(*scales: Tensor) -> None:
@@ -523,6 +619,47 @@ def fuse_moe_mxfp8_k32_bf16_candidate_fake(
     alpha=1.702,
     beta=1.0,
 ):
-    if output is not None:
-        return output
+    workspaces = (
+        row_indices,
+        topk_pos,
+        seqlens,
+        cu_seqlens,
+        grouped_hidden,
+        grouped_hidden_scale,
+        gate_output,
+        activated_output,
+        activated_scale,
+        down_output,
+    )
+    if output is not None or any(tensor is not None for tensor in workspaces):
+        raise RuntimeError(
+            "functional BF16 candidate does not accept output or workspaces"
+        )
     return torch.empty((hidden.shape[0], down_weight.shape[1]), dtype=torch.bfloat16, device=hidden.device)
+
+
+@torch.library.register_fake("hpc::fuse_moe_mxfp8_k32_bf16_candidate_out")
+def fuse_moe_mxfp8_k32_bf16_candidate_out_fake(
+    hidden,
+    gate_up_weight,
+    gate_up_weight_scale,
+    down_weight,
+    down_weight_scale,
+    topk_ids,
+    topk_weights,
+    output,
+    row_indices=None,
+    topk_pos=None,
+    seqlens=None,
+    cu_seqlens=None,
+    grouped_hidden=None,
+    grouped_hidden_scale=None,
+    gate_output=None,
+    activated_output=None,
+    activated_scale=None,
+    down_output=None,
+    activation_clamp=7.0,
+    alpha=1.702,
+    beta=1.0,
+):
+    return None

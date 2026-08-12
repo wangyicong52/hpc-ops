@@ -95,6 +95,9 @@ __global__ void quantize_scatter_mxfp8_k32_inputs_kernel(
       break;
     }
     const int dst_row = topk_pos[token * num_topk + slot];
+    if (dst_row < 0) {
+      continue;
+    }
     grouped_x[static_cast<int64_t>(dst_row) * k_groups * 32 + col] = q;
     if (lane == 0) {
       grouped_scale[static_cast<int64_t>(dst_row) * k_groups + group] = scale_code;

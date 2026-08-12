@@ -81,6 +81,142 @@ def assert_marlin_calibrated_close(out, ref):
     assert (1.0 - cosine.item()) <= MARLIN_CALIBRATED_ONE_MINUS_COSINE
 
 
+@pytest.fixture(scope="module")
+def minimax_m3_weights():
+    gen = torch.Generator(device="cuda").manual_seed(20260814)
+    gate_w = torch.randn(
+        (128, 384, 6144),
+        dtype=torch.float16,
+        device="cuda",
+        generator=gen,
+    ).to(torch.float8_e4m3fn)
+    gate_ws = torch.randint(
+        120,
+        134,
+        (128, 384, 192),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    down_w = torch.randn(
+        (128, 6144, 192),
+        dtype=torch.float16,
+        device="cuda",
+        generator=gen,
+    ).to(torch.float8_e4m3fn)
+    down_ws = torch.randint(
+        120,
+        134,
+        (128, 6144, 6),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    return gate_w, gate_ws, down_w, down_ws
+
+
+def make_fused_workspaces(num_tokens: int, topk: int = 4, num_experts: int = 128):
+    routed_rows = num_tokens * topk
+    routing_bytes = ((2 * routed_rows + 2 * num_experts + 1) * 4 + 15) & ~15
+    grouped_bytes = routed_rows * (6144 + 192)
+    gate_bytes = routed_rows * 384 * 2
+    workspace13 = torch.empty(
+        (routing_bytes + grouped_bytes + gate_bytes + 1) // 2,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    scratch = workspace13.view(torch.uint8).flatten()
+    offset = 0
+
+    def take(num_bytes, dtype, shape):
+        nonlocal offset
+        result = scratch[offset : offset + num_bytes].view(dtype).view(shape)
+        offset += num_bytes
+        return result
+
+    row_indices = take(routed_rows * 4, torch.int32, (routed_rows,))
+    topk_pos = take(routed_rows * 4, torch.int32, (num_tokens, topk))
+    seqlens = take(num_experts * 4, torch.int32, (num_experts,))
+    cu_seqlens = take(
+        (num_experts + 1) * 4,
+        torch.int32,
+        (num_experts + 1,),
+    )
+    offset = (offset + 15) & ~15
+    grouped_start = offset
+    grouped_hidden = take(
+        routed_rows * 6144,
+        torch.float8_e4m3fn,
+        (routed_rows, 6144),
+    )
+    grouped_hidden_scale = take(
+        routed_rows * 192,
+        torch.uint8,
+        (routed_rows, 192),
+    )
+    gate_output = take(
+        routed_rows * 384 * 2,
+        torch.bfloat16,
+        (routed_rows, 384),
+    )
+    activated_output = scratch[
+        grouped_start : grouped_start + routed_rows * 192
+    ].view(
+        torch.float8_e4m3fn
+    ).view(routed_rows, 192)
+    activated_scale = scratch[
+        grouped_start + routed_rows * 192 : grouped_start + routed_rows * 198
+    ].view(routed_rows, 6)
+    assert grouped_hidden.data_ptr() % 16 == 0
+    assert grouped_hidden_scale.data_ptr() % 16 == 0
+    assert gate_output.data_ptr() % 16 == 0
+    assert offset <= scratch.numel()
+
+    down_output = torch.empty(
+        (routed_rows, 6144),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    output = torch.empty(
+        (num_tokens, 6144),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    return {
+        "output": output,
+        "row_indices": row_indices,
+        "topk_pos": topk_pos,
+        "seqlens": seqlens,
+        "cu_seqlens": cu_seqlens,
+        "grouped_hidden": grouped_hidden,
+        "grouped_hidden_scale": grouped_hidden_scale,
+        "gate_output": gate_output,
+        "activated_output": activated_output,
+        "activated_scale": activated_scale,
+        "down_output": down_output,
+    }
+
+
+def make_topk_ids(num_tokens: int, pattern: str) -> torch.Tensor:
+    if pattern == "balanced":
+        token = torch.arange(num_tokens, dtype=torch.int32, device="cuda")[:, None]
+        slot = torch.arange(4, dtype=torch.int32, device="cuda")[None, :]
+        return (token * 4 + slot) % 128
+    if pattern == "hot":
+        return torch.arange(4, dtype=torch.int32, device="cuda").repeat(
+            num_tokens, 1
+        )
+    if pattern == "iid":
+        gen = torch.Generator(device="cuda").manual_seed(20260815 + num_tokens)
+        return torch.randint(
+            0,
+            128,
+            (num_tokens, 4),
+            dtype=torch.int32,
+            device="cuda",
+            generator=gen,
+        )
+    raise ValueError(f"unknown routing pattern: {pattern}")
+
+
 def test_mxfp8_k32_moe_routing_cache():
     topk_ids = torch.tensor([[0, 2], [1, 0], [2, 3]], dtype=torch.int32, device="cuda")
     cache = hpc.build_mxfp8_k32_moe_routing_cache(topk_ids, num_experts=4)
@@ -167,6 +303,162 @@ def test_fuse_moe_mxfp8_k32_bf16_candidate_matches_prequantized_path():
         hidden, gate_w, gate_ws, down_w, down_ws, topk_ids, topk_weights
     )
     assert_marlin_calibrated_close(out, ref)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,pattern",
+    [(16, "balanced"), (64, "hot"), (8192, "iid")],
+)
+def test_fuse_moe_mxfp8_k32_bf16_out_production_workspace(
+    minimax_m3_weights,
+    num_tokens,
+    pattern,
+):
+    gate_w, gate_ws, down_w, down_ws = minimax_m3_weights
+    gen = torch.Generator(device="cuda").manual_seed(20260816 + num_tokens)
+    hidden = torch.randn(
+        (num_tokens, 6144),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=gen,
+    ) / 10
+    topk_ids = make_topk_ids(num_tokens, pattern)
+    topk_weights = torch.softmax(
+        torch.randn(
+            (num_tokens, 4),
+            dtype=torch.float32,
+            device="cuda",
+            generator=gen,
+        ),
+        dim=-1,
+    )
+    workspaces = make_fused_workspaces(num_tokens)
+    workspaces["seqlens"].fill_(12345)
+
+    ref = hpc.fuse_moe_mxfp8_k32_bf16_candidate(
+        hidden,
+        gate_w,
+        gate_ws,
+        down_w,
+        down_ws,
+        topk_ids,
+        topk_weights,
+    )
+    out = hpc.fuse_moe_mxfp8_k32_bf16_candidate_out(
+        hidden,
+        gate_w,
+        gate_ws,
+        down_w,
+        down_ws,
+        topk_ids,
+        topk_weights,
+        **workspaces,
+    )
+
+    assert out is workspaces["output"]
+    assert int(workspaces["seqlens"].sum().item()) == num_tokens * 4
+    assert_marlin_calibrated_close(out, ref)
+
+
+def test_fuse_moe_mxfp8_k32_bf16_out_skips_invalid_routes(
+    minimax_m3_weights,
+):
+    gate_w, gate_ws, down_w, down_ws = minimax_m3_weights
+    num_tokens = 16
+    hidden = torch.randn(
+        (num_tokens, 6144),
+        dtype=torch.bfloat16,
+        device="cuda",
+    ) / 10
+    topk_ids = make_topk_ids(num_tokens, "balanced")
+    topk_ids[-1].fill_(-1)
+    topk_weights = torch.full(
+        (num_tokens, 4),
+        0.25,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    workspaces = make_fused_workspaces(num_tokens)
+
+    out = hpc.fuse_moe_mxfp8_k32_bf16_candidate_out(
+        hidden,
+        gate_w,
+        gate_ws,
+        down_w,
+        down_ws,
+        topk_ids,
+        topk_weights,
+        **workspaces,
+    )
+
+    assert torch.equal(
+        workspaces["topk_pos"][-1],
+        torch.full((4,), -1, dtype=torch.int32, device="cuda"),
+    )
+    assert int(workspaces["seqlens"].sum().item()) == (num_tokens - 1) * 4
+    assert torch.count_nonzero(out[-1]).item() == 0
+    assert torch.isfinite(out).all()
+
+
+def test_fuse_moe_mxfp8_k32_bf16_out_cuda_graph_replay(
+    minimax_m3_weights,
+):
+    gate_w, gate_ws, down_w, down_ws = minimax_m3_weights
+    num_tokens = 64
+    hidden = torch.randn(
+        (num_tokens, 6144),
+        dtype=torch.bfloat16,
+        device="cuda",
+    ) / 10
+    topk_ids = make_topk_ids(num_tokens, "balanced")
+    topk_weights = torch.full(
+        (num_tokens, 4),
+        0.25,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    workspaces = make_fused_workspaces(num_tokens)
+
+    for _ in range(3):
+        hpc.fuse_moe_mxfp8_k32_bf16_candidate_out(
+            hidden,
+            gate_w,
+            gate_ws,
+            down_w,
+            down_ws,
+            topk_ids,
+            topk_weights,
+            **workspaces,
+        )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        hpc.fuse_moe_mxfp8_k32_bf16_candidate_out(
+            hidden,
+            gate_w,
+            gate_ws,
+            down_w,
+            down_ws,
+            topk_ids,
+            topk_weights,
+            **workspaces,
+        )
+
+    hidden.copy_(torch.randn_like(hidden) / 10)
+    topk_ids.copy_(make_topk_ids(num_tokens, "hot"))
+    graph.replay()
+    torch.cuda.synchronize()
+    ref = hpc.fuse_moe_mxfp8_k32_bf16_candidate(
+        hidden,
+        gate_w,
+        gate_ws,
+        down_w,
+        down_ws,
+        topk_ids,
+        topk_weights,
+    )
+    assert_marlin_calibrated_close(workspaces["output"], ref)
 
 
 @pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
