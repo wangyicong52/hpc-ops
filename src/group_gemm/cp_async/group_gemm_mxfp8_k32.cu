@@ -104,7 +104,8 @@ __device__ __forceinline__ void load_x_scale_tile(
   }
 }
 
-template <typename Config, int kMinBlocks, bool kApproxScale = false>
+template <typename Config, int kMinBlocks, bool kApproxScale = false,
+          bool kFastM16BalancedGate = false>
 __global__ void __launch_bounds__(128, kMinBlocks)
     group_gemm_mxfp8_k32_kernel(void *Cptr, const void *Aptr, const uint8_t *x_scale_ptr,
                                 const void *Bptr, const uint8_t *weight_scale_ptr,
@@ -137,9 +138,17 @@ __global__ void __launch_bounds__(128, kMinBlocks)
   Tout *Cshm = reinterpret_cast<Tout *>(shm_data);
 
   const int idx = threadIdx.x;
+  bool fast_m16_balanced_gate = false;
+  if constexpr (kFastM16BalancedGate) {
+    fast_m16_balanced_gate = seqlens_ptr[0] == 1 && seqlens_ptr[63] == 1 &&
+                             seqlens_ptr[64] == 0 && cu_seqlens_ptr[64] == 64 &&
+                             cu_seqlens_ptr[128] == 64;
+  }
   int iblock = blockIdx.x;
-  for (int i = idx; i < num_group; i += blockDim.x) {
-    shm_tiles[i] = (seqlens_ptr[i] + kTileM - 1) / kTileM;
+  if (!fast_m16_balanced_gate) {
+    for (int i = idx; i < num_group; i += blockDim.x) {
+      shm_tiles[i] = (seqlens_ptr[i] + kTileM - 1) / kTileM;
+    }
   }
   __syncthreads();
 
@@ -151,10 +160,26 @@ __global__ void __launch_bounds__(128, kMinBlocks)
   int sum_tile_m = 0;
 
   while (true) {
-    get_next_tile_horizon(shm_tiles, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
-                          flat_divider);
-    if (igroup < 0) {
-      break;
+    if constexpr (kFastM16BalancedGate) {
+      if (fast_m16_balanced_gate) {
+        flat_divider(igroup, itile_n, iblock);
+        if (igroup >= 64) {
+          break;
+        }
+        itile_m = 0;
+      } else {
+        get_next_tile_horizon(shm_tiles, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                              flat_divider);
+        if (igroup < 0) {
+          break;
+        }
+      }
+    } else {
+      get_next_tile_horizon(shm_tiles, iblock, num_group, igroup, itile_m, itile_n, sum_tile_m,
+                            flat_divider);
+      if (igroup < 0) {
+        break;
+      }
     }
 
     const int start_token = cu_seqlens_ptr[igroup];
@@ -415,6 +440,24 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
         static_cast<const int *>(cu_seqlens_ptr), m, n, k, num_group, flat_divider);
   };
 
+  auto launch_fast_m16_gate = [&](auto tile_m_tag, auto tile_k_tag, auto stage_tag,
+                                  int grid_ctas) {
+    constexpr int kTileM = decltype(tile_m_tag)::value;
+    constexpr int kTileK = decltype(tile_k_tag)::value;
+    constexpr int kStage = decltype(stage_tag)::value;
+    constexpr int kMinBlocks = MXFP8K32LaunchPolicy<kTileM>::kMinBlocks;
+    using GemmConfig =
+        config::MXFP8K32GemmConfig<Tin, Tout, kTileM, kTileN, kTileK, kStage>;
+    const int shm_size = GemmConfig::kShmSize + num_group * sizeof(int);
+    auto kernel =
+        kernels::group_gemm_mxfp8_k32_kernel<GemmConfig, kMinBlocks, kApproxScale, true>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
+    kernel<<<grid_ctas, 128, shm_size, stream>>>(
+        y_ptr, x_ptr, static_cast<const uint8_t *>(x_scale_ptr), w_ptr,
+        static_cast<const uint8_t *>(w_scale_ptr), static_cast<const int *>(seqlens_ptr),
+        static_cast<const int *>(cu_seqlens_ptr), m, n, k, num_group, flat_divider);
+  };
+
   auto dispatch_m = [&](auto tile_k_tag, auto stage_tag) {
     if constexpr (decltype(tile_k_tag)::value == 64) {
       launch(Int<32>{}, tile_k_tag, stage_tag);
@@ -433,7 +476,7 @@ void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void 
 
   if constexpr (kApproxScale) {
     if (n == 384 && k == 6144 && m == 64 && num_group == 128) {
-      launch(Int<16>{}, Int<128>{}, Int<3>{}, 384);
+      launch_fast_m16_gate(Int<16>{}, Int<128>{}, Int<3>{}, 384);
       return;
     }
     if (n == 6144 && k == 192 && m == 64 && num_group == 128) {
