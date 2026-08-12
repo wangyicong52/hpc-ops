@@ -149,8 +149,8 @@ __global__ void __launch_bounds__(128, kMinBlocks)
     for (int i = idx; i < num_group; i += blockDim.x) {
       shm_tiles[i] = (seqlens_ptr[i] + kTileM - 1) / kTileM;
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   const int ntile = k / kTileK;
   const int num_x_scale_k = k / 32;
