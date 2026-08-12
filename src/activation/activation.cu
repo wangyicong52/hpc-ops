@@ -528,6 +528,46 @@ __global__ void scaled_fp8_quant_kernel(__nv_fp8_e4m3 *__restrict__ output,
   }
 }
 
+__global__ void swigluoai_mxfp8_k32_quant_kernel(
+    __nv_fp8_e4m3 *__restrict__ output, uint8_t *__restrict__ output_scale,
+    const __nv_bfloat16 *__restrict__ input, int num_row, int intermediate_size,
+    float activation_clamp, float alpha, float beta) {
+  const int scale_group = blockIdx.x % (intermediate_size / 32);
+  const int row = blockIdx.x / (intermediate_size / 32);
+  const int lane = threadIdx.x;
+  if (row >= num_row || lane >= 32) {
+    return;
+  }
+
+  const int col = scale_group * 32 + lane;
+  const int input_row_offset = row * intermediate_size * 2;
+  const float gate_raw = __bfloat162float(input[input_row_offset + col]);
+  const float up_raw = __bfloat162float(input[input_row_offset + intermediate_size + col]);
+  const float gate = maybe_clamp_gate(gate_raw, activation_clamp);
+  const float up = maybe_clamp_up(up_raw, activation_clamp);
+  float activated = gate * rcpf_ftz(1.0f + expf_ftz(-alpha * gate)) * (up + beta);
+  activated = __bfloat162float(__float2bfloat16_rn(activated));
+
+  float max_abs = warp_reduce_max_down(fabsf(activated));
+  max_abs = __shfl_sync(0xFFFFFFFF, max_abs, 0);
+  int exponent = -127;
+  if (max_abs > 0.0f) {
+    exponent = static_cast<int>(floorf(log2f(max_abs)));
+    exponent = exponent < -127 ? -127 : exponent;
+    exponent = exponent > 127 ? 127 : exponent;
+  }
+  int scale_code_int = exponent + 127;
+  scale_code_int = scale_code_int < 0 ? 0 : scale_code_int;
+  scale_code_int = scale_code_int > 254 ? 254 : scale_code_int;
+  const uint8_t scale_code = static_cast<uint8_t>(scale_code_int);
+  exponent = static_cast<int>(scale_code) - 127;
+  const float scale = exp2f(static_cast<float>(exponent));
+  output[row * intermediate_size + col] = __nv_fp8_e4m3(activated / scale);
+  if (lane == 0) {
+    output_scale[row * (intermediate_size / 32) + scale_group] = scale_code;
+  }
+}
+
 }  // namespace kernels
 
 void act_mul_and_quant_async(__nv_fp8_e4m3 *out_ptr, const __nv_bfloat16 *gate_up_ptr,
@@ -814,6 +854,16 @@ void scaled_fp8_quant_async(__nv_fp8_e4m3 *output_ptr, const __half *input_ptr,
 void scaled_fp8_quant_async(__nv_fp8_e4m3 *output_ptr, const float *input_ptr,
                             const float *scale_ptr, int64_t numel, cudaStream_t stream) {
   scaled_fp8_quant_async_impl(output_ptr, input_ptr, scale_ptr, numel, stream);
+}
+
+void swigluoai_mxfp8_k32_quant_async(__nv_fp8_e4m3 *output_ptr, uint8_t *scale_ptr,
+                                     const __nv_bfloat16 *input_ptr, int num_row,
+                                     int intermediate_size, float activation_clamp, float alpha,
+                                     float beta, cudaStream_t stream) {
+  dim3 grid(num_row * (intermediate_size / 32));
+  dim3 block(32);
+  kernels::swigluoai_mxfp8_k32_quant_kernel<<<grid, block, 0, stream>>>(
+      output_ptr, scale_ptr, input_ptr, num_row, intermediate_size, activation_clamp, alpha, beta);
 }
 
 }  // namespace activation

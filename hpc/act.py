@@ -114,6 +114,20 @@ def scaled_fp8_quant(
     return torch.ops.hpc.scaled_fp8_quant(input, scale, output)
 
 
+def swigluoai_mxfp8_k32_quant(
+    input: Tensor,
+    output: Optional[Tensor] = None,
+    output_scale: Optional[Tensor] = None,
+    activation_clamp: float = 7.0,
+    alpha: float = 1.702,
+    beta: float = 1.0,
+) -> Tuple[Tensor, Tensor]:
+    """Fuse MiniMax-M3 SWIGLUOAI activation with MXFP8 K32 quantization."""
+    return torch.ops.hpc.swigluoai_mxfp8_k32_quant(
+        input, output, output_scale, activation_clamp, alpha, beta
+    )
+
+
 @torch.library.register_fake("hpc::act_mul_and_quant")
 def act_mul_and_quant_fake(input, scale, use_bf16_mul, output):
     return torch.empty(
@@ -149,5 +163,24 @@ def scaled_fp8_quant_fake(input, scale=None, output=None):
     )
     scale_tensor = (
         scale if scale is not None else torch.empty((1,), dtype=torch.float32, device=input.device)
+    )
+    return output_tensor, scale_tensor
+
+
+@torch.library.register_fake("hpc::swigluoai_mxfp8_k32_quant")
+def swigluoai_mxfp8_k32_quant_fake(
+    input, output=None, output_scale=None, activation_clamp=7.0, alpha=1.702, beta=1.0
+):
+    out_shape = (*input.shape[:-1], input.shape[-1] // 2)
+    scale_shape = (*input.shape[:-1], input.shape[-1] // 64)
+    output_tensor = (
+        output
+        if output is not None
+        else torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=input.device)
+    )
+    scale_tensor = (
+        output_scale
+        if output_scale is not None
+        else torch.empty(scale_shape, dtype=torch.uint8, device=input.device)
     )
     return output_tensor, scale_tensor

@@ -69,6 +69,9 @@ def hpc_body_candidate(
     s13,
     s2,
     hidden_dim,
+    use_fused_activation_quant=False,
+    use_hpc_reduce=False,
+    topk_pos=None,
 ):
     gate_out = torch.empty(
         (grouped_hidden_q.shape[0], w13.shape[1]),
@@ -85,8 +88,13 @@ def hpc_body_candidate(
         output=gate_out,
     )
 
-    activated = swigluoai_uninterleave_activation(gate_out, CLAMP_LIMIT, GEMM1_ALPHA, GEMM1_BETA)
-    activated_q, activated_scale = quant_mxfp8_k32(activated)
+    if use_fused_activation_quant:
+        activated_q, activated_scale = hpc.swigluoai_mxfp8_k32_quant(
+            gate_out, activation_clamp=CLAMP_LIMIT, alpha=GEMM1_ALPHA, beta=GEMM1_BETA
+        )
+    else:
+        activated = swigluoai_uninterleave_activation(gate_out, CLAMP_LIMIT, GEMM1_ALPHA, GEMM1_BETA)
+        activated_q, activated_scale = quant_mxfp8_k32(activated)
     routed_down = torch.empty(
         (activated_q.shape[0], hidden_dim),
         dtype=torch.bfloat16,
@@ -102,9 +110,12 @@ def hpc_body_candidate(
         output=routed_down,
     )
 
-    flat_topk_weights = topk_weights.reshape(-1).index_select(
-        0, route_order.flat_route_indices
-    ).float()
+    if use_hpc_reduce:
+        if topk_pos is None:
+            raise ValueError("topk_pos is required when use_hpc_reduce=True")
+        return hpc.reduce(routed_down, topk_pos, topk_weights)
+
+    flat_topk_weights = topk_weights.reshape(-1).index_select(0, route_order.flat_route_indices).float()
     final_output = torch.zeros(
         (topk_weights.shape[0], hidden_dim),
         dtype=torch.float32,
@@ -151,6 +162,10 @@ def prepare_hpc_body_inputs(hidden, topk_ids, topk_weights, w13, w2, s13, s2, ex
     flat_topk_weights = topk_weights.reshape(-1).index_select(
         0, route_order.flat_route_indices
     ).float()
+    topk_pos = torch.empty((topk_ids.numel(),), dtype=torch.int32, device=hidden.device)
+    topk_pos[route_order.flat_route_indices] = torch.arange(
+        route_order.flat_route_indices.numel(), dtype=torch.int32, device=hidden.device
+    )
     return {
         "grouped_hidden_q": grouped_hidden_q,
         "grouped_hidden_scale": grouped_hidden_scale,
@@ -161,6 +176,7 @@ def prepare_hpc_body_inputs(hidden, topk_ids, topk_weights, w13, w2, s13, s2, ex
         "activated_scale": activated_scale,
         "routed_down": routed_down,
         "flat_topk_weights": flat_topk_weights,
+        "topk_pos": topk_pos.view_as(topk_ids),
     }
 
 
@@ -247,6 +263,32 @@ def main():
                         s2,
                         args.hidden,
                     ),
+                    "hpc_body_fused_act_quant": hpc_body_candidate(
+                        grouped_hidden_q,
+                        grouped_hidden_scale,
+                        route_order,
+                        topk_weights,
+                        w13,
+                        w2,
+                        s13,
+                        s2,
+                        args.hidden,
+                        use_fused_activation_quant=True,
+                    ),
+                    "hpc_body_fused_act_quant_reduce": hpc_body_candidate(
+                        grouped_hidden_q,
+                        grouped_hidden_scale,
+                        route_order,
+                        topk_weights,
+                        w13,
+                        w2,
+                        s13,
+                        s2,
+                        args.hidden,
+                        use_fused_activation_quant=True,
+                        use_hpc_reduce=True,
+                        topk_pos=prepared_hpc["topk_pos"],
+                    ),
                     "hpc_full": hpc_full_candidate(
                         hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
                     ),
@@ -273,8 +315,40 @@ def main():
                         s2,
                         args.hidden,
                     ),
+                    "hpc_body_fused_act_quant": lambda: hpc_body_candidate(
+                        grouped_hidden_q,
+                        grouped_hidden_scale,
+                        route_order,
+                        topk_weights,
+                        w13,
+                        w2,
+                        s13,
+                        s2,
+                        args.hidden,
+                        use_fused_activation_quant=True,
+                    ),
+                    "hpc_body_fused_act_quant_reduce": lambda: hpc_body_candidate(
+                        grouped_hidden_q,
+                        grouped_hidden_scale,
+                        route_order,
+                        topk_weights,
+                        w13,
+                        w2,
+                        s13,
+                        s2,
+                        args.hidden,
+                        use_fused_activation_quant=True,
+                        use_hpc_reduce=True,
+                        topk_pos=prepared_hpc["topk_pos"],
+                    ),
                     "hpc_full": lambda: hpc_full_candidate(
                         hidden, topk_ids, topk_weights, w13, w2, s13, s2, args.experts
+                    ),
+                    "hpc_fused_activation_quant": lambda: hpc.swigluoai_mxfp8_k32_quant(
+                        prepared_hpc["gate_out"],
+                        activation_clamp=CLAMP_LIMIT,
+                        alpha=GEMM1_ALPHA,
+                        beta=GEMM1_BETA,
                     ),
                     "hpc_gate": lambda: hpc.group_gemm_mxfp8_k32_candidate(
                         grouped_hidden_q,
@@ -306,6 +380,9 @@ def main():
                             prepared_hpc["routed_down"].float()
                             * prepared_hpc["flat_topk_weights"][:, None],
                         ),
+                    ),
+                    "hpc_reduce_kernel": lambda: hpc.reduce(
+                        prepared_hpc["routed_down"], prepared_hpc["topk_pos"], topk_weights
                     ),
                 }
 

@@ -52,6 +52,11 @@ void scaled_fp8_quant_async(__nv_fp8_e4m3 *output_ptr, const __half *input_ptr,
 void scaled_fp8_quant_async(__nv_fp8_e4m3 *output_ptr, const float *input_ptr,
                             const float *scale_ptr, int64_t numel, cudaStream_t stream);
 
+void swigluoai_mxfp8_k32_quant_async(__nv_fp8_e4m3 *output_ptr, uint8_t *scale_ptr,
+                                     const __nv_bfloat16 *input_ptr, int num_row,
+                                     int intermediate_size, float activation_clamp, float alpha,
+                                     float beta, cudaStream_t stream);
+
 }  // namespace activation
 }  // namespace hpc
 

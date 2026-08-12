@@ -115,6 +115,38 @@ def ref_masked_act_mul_and_blockwise_quant(gate_up, num_per_expert):
     return outfp8, scale
 
 
+def ref_swigluoai_mxfp8_k32_quant(gate_up, activation_clamp=7.0, alpha=1.702, beta=1.0):
+    gate, up = torch.chunk(gate_up.float(), 2, dim=-1)
+    gate = torch.clamp(gate, max=activation_clamp)
+    up = torch.clamp(up, min=-activation_clamp, max=activation_clamp)
+    activated = (gate * torch.sigmoid(alpha * gate) * (up + beta)).to(torch.bfloat16)
+    rows, cols = activated.shape
+    blocked = activated.float().view(rows, cols // 32, 32)
+    amax = blocked.abs().amax(dim=-1).clamp_min(torch.finfo(torch.float32).tiny)
+    exponent = torch.floor(torch.log2(amax)).clamp(-127, 127)
+    scale_code = torch.clamp(exponent + 127, 0, 254).to(torch.uint8)
+    scale = torch.exp2(exponent)
+    output = (blocked / scale[..., None]).view(rows, cols).to(torch.float8_e4m3fn)
+    return output, scale_code
+
+
+@pytest.mark.parametrize("num_rows", [1, 7, 64])
+@pytest.mark.parametrize("intermediate_size", [192])
+def test_swigluoai_mxfp8_k32_quant(num_rows, intermediate_size):
+    gate_up_out = (
+        torch.randn((num_rows, intermediate_size * 2), dtype=torch.bfloat16, device="cuda") / 3
+    )
+    gt, gt_scale = ref_swigluoai_mxfp8_k32_quant(gate_up_out)
+    my, my_scale = hpc.swigluoai_mxfp8_k32_quant(gate_up_out)
+
+    assert gt.shape == my.shape
+    assert gt.dtype == my.dtype
+    assert gt_scale.shape == my_scale.shape
+    assert gt_scale.dtype == my_scale.dtype
+    assert torch.equal(gt_scale.cpu(), my_scale.cpu())
+    assert torch.equal(gt.cpu().view(torch.int8), my.cpu().view(torch.int8))
+
+
 @pytest.mark.parametrize("num_expert", [32])
 @pytest.mark.parametrize("num_max_tokens_per_expert", [336])
 @pytest.mark.parametrize("num_intermediate_size", [2048])

@@ -201,6 +201,57 @@ std::tuple<torch::Tensor, torch::Tensor> scaled_fp8_quant_entry(
   return std::make_tuple(output_tensor, scale_tensor);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> swigluoai_mxfp8_k32_quant_entry(
+    const torch::Tensor &input, std::optional<torch::Tensor> output,
+    std::optional<torch::Tensor> output_scale, double activation_clamp, double alpha,
+    double beta) {
+  auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+
+  TORCH_CHECK(input.device().is_cuda(), "input must be a CUDA tensor");
+  TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+  TORCH_CHECK(input.scalar_type() == torch::kBFloat16, "input dtype must be bfloat16");
+  TORCH_CHECK(input.dim() >= 2, "input must have at least 2 dimensions");
+  TORCH_CHECK(input.size(-1) % 64 == 0, "input last dimension must be divisible by 64");
+  const int64_t intermediate_size = input.size(-1) / 2;
+  TORCH_CHECK(intermediate_size % 32 == 0, "intermediate size must be divisible by 32");
+
+  std::vector<int64_t> output_shape(input.sizes().begin(), input.sizes().end());
+  output_shape[output_shape.size() - 1] = intermediate_size;
+  auto output_scale_shape = output_shape;
+  output_scale_shape[output_scale_shape.size() - 1] = intermediate_size / 32;
+
+  auto output_tensor =
+      output.has_value() ? output.value() : torch::empty(output_shape, input.options().dtype(torch::kFloat8_e4m3fn));
+  auto output_scale_tensor =
+      output_scale.has_value() ? output_scale.value() : torch::empty(output_scale_shape, input.options().dtype(torch::kUInt8));
+
+  TORCH_CHECK(output_tensor.device().is_cuda(), "output must be a CUDA tensor");
+  TORCH_CHECK(output_tensor.is_contiguous(), "output must be contiguous");
+  TORCH_CHECK(output_tensor.sizes() == output_shape, "output shape mismatch");
+  TORCH_CHECK(output_tensor.scalar_type() == torch::kFloat8_e4m3fn,
+              "output dtype must be float8_e4m3fn");
+  TORCH_CHECK(output_scale_tensor.device().is_cuda(), "output_scale must be a CUDA tensor");
+  TORCH_CHECK(output_scale_tensor.is_contiguous(), "output_scale must be contiguous");
+  TORCH_CHECK(output_scale_tensor.sizes() == output_scale_shape, "output_scale shape mismatch");
+  TORCH_CHECK(output_scale_tensor.scalar_type() == torch::kUInt8, "output_scale dtype must be uint8");
+
+  int64_t num_row64 = 1;
+  for (int i = 0; i < input.dim() - 1; ++i) {
+    num_row64 *= input.size(i);
+  }
+  TORCH_CHECK(num_row64 <= std::numeric_limits<int>::max(), "too many rows");
+  TORCH_CHECK(intermediate_size <= std::numeric_limits<int>::max(), "intermediate too large");
+
+  swigluoai_mxfp8_k32_quant_async(
+      reinterpret_cast<__nv_fp8_e4m3 *>(output_tensor.mutable_data_ptr()),
+      output_scale_tensor.mutable_data_ptr<uint8_t>(),
+      reinterpret_cast<const __nv_bfloat16 *>(input.const_data_ptr()), static_cast<int>(num_row64),
+      static_cast<int>(intermediate_size), static_cast<float>(activation_clamp),
+      static_cast<float>(alpha), static_cast<float>(beta), stream);
+
+  return std::make_tuple(output_tensor, output_scale_tensor);
+}
+
 }  // namespace activation
 }  // namespace hpc
 
@@ -222,4 +273,9 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
          &hpc::activation::masked_act_mul_and_blockwise_quant_entry);
   m.def("scaled_fp8_quant(Tensor input, Tensor? scale, Tensor? output) -> (Tensor, Tensor)");
   m.impl("scaled_fp8_quant", torch::kCUDA, &hpc::activation::scaled_fp8_quant_entry);
+  m.def(
+      "swigluoai_mxfp8_k32_quant(Tensor input, Tensor? output, Tensor? output_scale, "
+      "float activation_clamp, float alpha, float beta) -> (Tensor, Tensor)");
+  m.impl("swigluoai_mxfp8_k32_quant", torch::kCUDA,
+         &hpc::activation::swigluoai_mxfp8_k32_quant_entry);
 }
