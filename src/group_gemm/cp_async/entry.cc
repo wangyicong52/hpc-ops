@@ -418,6 +418,187 @@ torch::Tensor fuse_moe_mxfp8_k32_candidate_entry(
   return output_tensor;
 }
 
+torch::Tensor fuse_moe_mxfp8_k32_bf16_candidate_entry(
+    const torch::Tensor &hidden, const torch::Tensor &gate_up_weight,
+    const torch::Tensor &gate_up_weight_scale, const torch::Tensor &down_weight,
+    const torch::Tensor &down_weight_scale, const torch::Tensor &topk_ids,
+    const torch::Tensor &topk_weights, std::optional<torch::Tensor> output,
+    std::optional<torch::Tensor> row_indices, std::optional<torch::Tensor> topk_pos,
+    std::optional<torch::Tensor> seqlens, std::optional<torch::Tensor> cu_seqlens,
+    std::optional<torch::Tensor> grouped_hidden, std::optional<torch::Tensor> grouped_hidden_scale,
+    std::optional<torch::Tensor> gate_output, std::optional<torch::Tensor> activated_output,
+    std::optional<torch::Tensor> activated_scale, std::optional<torch::Tensor> down_output,
+    double activation_clamp, double alpha, double beta) {
+  TORCH_CHECK(hidden.is_cuda() && gate_up_weight.is_cuda() && gate_up_weight_scale.is_cuda() &&
+                  down_weight.is_cuda() && down_weight_scale.is_cuda() && topk_ids.is_cuda() &&
+                  topk_weights.is_cuda(),
+              "all inputs must be CUDA tensors");
+  TORCH_CHECK(hidden.is_contiguous() && gate_up_weight.is_contiguous() &&
+                  gate_up_weight_scale.is_contiguous() && down_weight.is_contiguous() &&
+                  down_weight_scale.is_contiguous() && topk_ids.is_contiguous() &&
+                  topk_weights.is_contiguous(),
+              "all inputs must be contiguous");
+  TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
+  TORCH_CHECK(gate_up_weight.scalar_type() == at::kFloat8_e4m3fn,
+              "gate_up_weight must be float8_e4m3fn");
+  TORCH_CHECK(down_weight.scalar_type() == at::kFloat8_e4m3fn,
+              "down_weight must be float8_e4m3fn");
+  TORCH_CHECK(gate_up_weight_scale.scalar_type() == at::kByte,
+              "gate_up_weight_scale must be uint8");
+  TORCH_CHECK(down_weight_scale.scalar_type() == at::kByte, "down_weight_scale must be uint8");
+  TORCH_CHECK(topk_ids.scalar_type() == at::kInt, "topk_ids must be int32");
+  TORCH_CHECK(topk_weights.scalar_type() == at::kFloat, "topk_weights must be float32");
+  TORCH_CHECK(hidden.dim() == 2 && topk_ids.dim() == 2, "hidden and topk_ids must be 2D");
+
+  const int num_tokens = hidden.size(0);
+  const int hidden_dim = hidden.size(1);
+  const int num_topk = topk_ids.size(1);
+  const int total_routed = num_tokens * num_topk;
+  const int num_experts = gate_up_weight.size(0);
+  const int gate_n = gate_up_weight.size(1);
+  TORCH_CHECK(hidden_dim == 6144 && gate_n == 384,
+              "only MiniMax-M3 TP16 Gate shape is supported");
+  TORCH_CHECK(topk_ids.size(0) == num_tokens && topk_weights.sizes() == topk_ids.sizes(),
+              "topk tensor shape mismatch");
+  TORCH_CHECK(num_topk > 0 && num_topk <= 4, "MiniMax-M3 BF16 fused path requires topk in (0, 4]");
+  TORCH_CHECK(gate_up_weight.size(2) == hidden_dim, "gate_up_weight K mismatch");
+  TORCH_CHECK(gate_up_weight_scale.sizes() ==
+                  at::IntArrayRef({num_experts, gate_n, hidden_dim / 32}),
+              "gate_up_weight_scale shape mismatch");
+  TORCH_CHECK(down_weight.size(0) == num_experts && down_weight.size(1) == hidden_dim &&
+                  down_weight.size(2) == gate_n / 2,
+              "down_weight shape mismatch");
+  TORCH_CHECK(down_weight_scale.sizes() ==
+                  at::IntArrayRef({num_experts, hidden_dim, (gate_n / 2) / 32}),
+              "down_weight_scale shape mismatch");
+  TORCH_CHECK(num_experts > 0 && num_experts <= 512, "num_experts must be in [1, 512]");
+
+  auto stream = at::cuda::getCurrentCUDAStream(hidden.get_device());
+  auto fp8_options = hidden.options().dtype(torch::kFloat8_e4m3fn);
+  auto bf16_options = hidden.options();
+  auto u8_options = hidden.options().dtype(torch::kUInt8);
+  auto int_options = hidden.options().dtype(torch::kInt32);
+
+  torch::Tensor row_indices_tensor =
+      row_indices.has_value() ? row_indices.value() : torch::empty({total_routed}, int_options);
+  torch::Tensor topk_pos_tensor =
+      topk_pos.has_value() ? topk_pos.value() : torch::empty({num_tokens, num_topk}, int_options);
+  torch::Tensor seqlens_tensor =
+      seqlens.has_value() ? seqlens.value() : torch::zeros({num_experts}, int_options);
+  torch::Tensor cu_seqlens_tensor =
+      cu_seqlens.has_value() ? cu_seqlens.value() : torch::empty({num_experts + 1}, int_options);
+  torch::Tensor tiles = torch::empty({num_experts}, int_options);
+  torch::Tensor cu_tiles = torch::empty({num_experts + 1}, int_options);
+
+  TORCH_CHECK(row_indices_tensor.sizes() == at::IntArrayRef({total_routed}),
+              "row_indices shape mismatch");
+  TORCH_CHECK(topk_pos_tensor.sizes() == at::IntArrayRef({num_tokens, num_topk}),
+              "topk_pos shape mismatch");
+  TORCH_CHECK(seqlens_tensor.sizes() == at::IntArrayRef({num_experts}),
+              "seqlens shape mismatch");
+  TORCH_CHECK(cu_seqlens_tensor.sizes() == at::IntArrayRef({num_experts + 1}),
+              "cu_seqlens shape mismatch");
+  TORCH_CHECK(row_indices_tensor.scalar_type() == at::kInt &&
+                  topk_pos_tensor.scalar_type() == at::kInt &&
+                  seqlens_tensor.scalar_type() == at::kInt &&
+                  cu_seqlens_tensor.scalar_type() == at::kInt,
+              "routing workspace tensors must be int32");
+  TORCH_CHECK(row_indices_tensor.is_contiguous() && topk_pos_tensor.is_contiguous() &&
+                  seqlens_tensor.is_contiguous() && cu_seqlens_tensor.is_contiguous(),
+              "routing workspace tensors must be contiguous");
+
+  torch::Tensor grouped_hidden_tensor =
+      grouped_hidden.has_value() ? grouped_hidden.value()
+                                 : torch::empty({total_routed, hidden_dim}, fp8_options);
+  torch::Tensor grouped_hidden_scale_tensor =
+      grouped_hidden_scale.has_value()
+          ? grouped_hidden_scale.value()
+          : torch::empty({total_routed, hidden_dim / 32}, u8_options);
+  torch::Tensor gate_output_tensor =
+      gate_output.has_value() ? gate_output.value()
+                              : torch::empty({total_routed, gate_n}, bf16_options);
+  torch::Tensor activated_output_tensor =
+      activated_output.has_value() ? activated_output.value()
+                                   : torch::empty({total_routed, gate_n / 2}, fp8_options);
+  torch::Tensor activated_scale_tensor =
+      activated_scale.has_value()
+          ? activated_scale.value()
+          : torch::empty({total_routed, (gate_n / 2) / 32}, u8_options);
+  torch::Tensor down_output_tensor =
+      down_output.has_value() ? down_output.value()
+                              : torch::empty({total_routed, hidden_dim}, bf16_options);
+  torch::Tensor output_tensor =
+      output.has_value() ? output.value() : torch::empty({num_tokens, hidden_dim}, bf16_options);
+
+  TORCH_CHECK(grouped_hidden_tensor.sizes() == at::IntArrayRef({total_routed, hidden_dim}),
+              "grouped_hidden shape mismatch");
+  TORCH_CHECK(grouped_hidden_scale_tensor.sizes() ==
+                  at::IntArrayRef({total_routed, hidden_dim / 32}),
+              "grouped_hidden_scale shape mismatch");
+  TORCH_CHECK(gate_output_tensor.sizes() == at::IntArrayRef({total_routed, gate_n}),
+              "gate_output shape mismatch");
+  TORCH_CHECK(activated_output_tensor.sizes() == at::IntArrayRef({total_routed, gate_n / 2}),
+              "activated_output shape mismatch");
+  TORCH_CHECK(activated_scale_tensor.sizes() ==
+                  at::IntArrayRef({total_routed, (gate_n / 2) / 32}),
+              "activated_scale shape mismatch");
+  TORCH_CHECK(down_output_tensor.sizes() == at::IntArrayRef({total_routed, hidden_dim}),
+              "down_output shape mismatch");
+  TORCH_CHECK(output_tensor.sizes() == at::IntArrayRef({num_tokens, hidden_dim}),
+              "output shape mismatch");
+  TORCH_CHECK(grouped_hidden_tensor.scalar_type() == at::kFloat8_e4m3fn &&
+                  activated_output_tensor.scalar_type() == at::kFloat8_e4m3fn,
+              "fp8 buffers must be float8_e4m3fn");
+  TORCH_CHECK(grouped_hidden_scale_tensor.scalar_type() == at::kByte &&
+                  activated_scale_tensor.scalar_type() == at::kByte,
+              "scale buffers must be uint8");
+  TORCH_CHECK(gate_output_tensor.scalar_type() == at::kBFloat16 &&
+                  down_output_tensor.scalar_type() == at::kBFloat16 &&
+                  output_tensor.scalar_type() == at::kBFloat16,
+              "bf16 buffers must be bfloat16");
+
+  const int num_seq_per_group_avg = total_routed / num_experts;
+  hpc::fuse_moe_cp_async::count_and_build_indices_async(
+      topk_ids.const_data_ptr(), row_indices_tensor.mutable_data_ptr(),
+      topk_pos_tensor.mutable_data_ptr(), seqlens_tensor.mutable_data_ptr(),
+      cu_seqlens_tensor.mutable_data_ptr(), tiles.mutable_data_ptr(), cu_tiles.mutable_data_ptr(),
+      nullptr, nullptr, 0, 0, 0, 0, num_tokens, num_topk, num_experts, 0,
+      num_seq_per_group_avg, stream);
+
+  quantize_scatter_mxfp8_k32_inputs_async(
+      grouped_hidden_tensor.mutable_data_ptr(), grouped_hidden_scale_tensor.mutable_data_ptr(),
+      hidden.const_data_ptr(), topk_pos_tensor.const_data_ptr(), num_tokens, num_topk, hidden_dim,
+      stream);
+
+  const int avg = num_experts > 0 ? total_routed / num_experts : 0;
+  group_gemm_mxfp8_k32_candidate_async(
+      gate_output_tensor.mutable_data_ptr(), grouped_hidden_tensor.const_data_ptr(),
+      grouped_hidden_scale_tensor.const_data_ptr(), gate_up_weight.const_data_ptr(),
+      gate_up_weight_scale.const_data_ptr(), seqlens_tensor.const_data_ptr(),
+      cu_seqlens_tensor.const_data_ptr(), total_routed, gate_n, hidden_dim, num_experts, avg,
+      stream);
+
+  hpc::activation::swigluoai_mxfp8_k32_quant_async(
+      reinterpret_cast<__nv_fp8_e4m3 *>(activated_output_tensor.mutable_data_ptr()),
+      activated_scale_tensor.mutable_data_ptr<uint8_t>(),
+      reinterpret_cast<const __nv_bfloat16 *>(gate_output_tensor.const_data_ptr()),
+      total_routed, gate_n / 2, static_cast<float>(activation_clamp), static_cast<float>(alpha),
+      static_cast<float>(beta), stream);
+
+  group_gemm_mxfp8_k32_candidate_async(
+      down_output_tensor.mutable_data_ptr(), activated_output_tensor.const_data_ptr(),
+      activated_scale_tensor.const_data_ptr(), down_weight.const_data_ptr(),
+      down_weight_scale.const_data_ptr(), seqlens_tensor.const_data_ptr(),
+      cu_seqlens_tensor.const_data_ptr(), total_routed, hidden_dim, gate_n / 2, num_experts, avg,
+      stream);
+
+  hpc::fuse_moe::reduce_async(output_tensor.mutable_data_ptr(), down_output_tensor.const_data_ptr(),
+                              topk_pos_tensor.const_data_ptr(), topk_weights.const_data_ptr(),
+                              nullptr, total_routed, num_tokens, hidden_dim, num_topk, false,
+                              stream);
+  return output_tensor;
+}
+
 }  // namespace group_gemm_cp_async
 }  // namespace hpc
 
@@ -465,4 +646,15 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "float activation_clamp=7., float alpha=1.702, float beta=1.) -> (Tensor)");
   m.impl("fuse_moe_mxfp8_k32_candidate", torch::kCUDA,
          &hpc::group_gemm_cp_async::fuse_moe_mxfp8_k32_candidate_entry);
+
+  m.def(
+      "fuse_moe_mxfp8_k32_bf16_candidate(Tensor hidden, Tensor gate_up_weight, Tensor "
+      "gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor? output=None, Tensor? row_indices=None, Tensor? "
+      "topk_pos=None, Tensor? seqlens=None, Tensor? cu_seqlens=None, Tensor? "
+      "grouped_hidden=None, Tensor? grouped_hidden_scale=None, Tensor? gate_output=None, "
+      "Tensor? activated_output=None, Tensor? activated_scale=None, Tensor? down_output=None, "
+      "float activation_clamp=7., float alpha=1.702, float beta=1.) -> (Tensor)");
+  m.impl("fuse_moe_mxfp8_k32_bf16_candidate", torch::kCUDA,
+         &hpc::group_gemm_cp_async::fuse_moe_mxfp8_k32_bf16_candidate_entry);
 }

@@ -13,6 +13,18 @@ MARLIN_CALIBRATED_REL_L2 = 4.22e-2
 MARLIN_CALIBRATED_ONE_MINUS_COSINE = 8.5e-4
 
 
+def quant_mxfp8_k32(x):
+    m, k = x.shape
+    groups = k // 32
+    blocked = x.float().view(m, groups, 32)
+    amax = blocked.abs().amax(dim=-1).clamp_min(torch.finfo(torch.float32).tiny)
+    exponent = torch.floor(torch.log2(amax)).clamp(-127, 127)
+    scale_byte = torch.clamp(exponent + 127, 0, 254).to(torch.uint8)
+    scale = torch.exp2(exponent)
+    q = (blocked / scale[..., None]).view(m, k).to(torch.float8_e4m3fn)
+    return q, scale_byte
+
+
 def make_inputs(num_group: int, n: int, k: int, seqlens_list: list[int], seed: int = 0):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     seqlens = torch.tensor(seqlens_list, dtype=torch.int32, device="cuda")
@@ -120,6 +132,41 @@ def test_fuse_moe_mxfp8_k32_candidate_matches_manual_chain():
         hidden_q, hidden_scale, gate_w, gate_ws, down_w, down_ws, cache, topk_weights
     )
     assert torch.equal(out.cpu().view(torch.int16), manual.cpu().view(torch.int16))
+
+
+def test_fuse_moe_mxfp8_k32_bf16_candidate_matches_prequantized_path():
+    num_tokens = 7
+    topk = 2
+    num_experts = 4
+    gen = torch.Generator(device="cuda").manual_seed(20260813)
+
+    hidden = torch.randn((num_tokens, 6144), dtype=torch.bfloat16, device="cuda", generator=gen) / 10
+    hidden_q, hidden_scale = quant_mxfp8_k32(hidden)
+    gate_w = torch.randn((num_experts, 384, 6144), dtype=torch.float16, device="cuda", generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    gate_ws = torch.randint(120, 134, (num_experts, 384, 192), dtype=torch.uint8, device="cuda")
+    down_w = torch.randn((num_experts, 6144, 192), dtype=torch.float16, device="cuda", generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    down_ws = torch.randint(120, 134, (num_experts, 6144, 6), dtype=torch.uint8, device="cuda")
+    topk_ids = torch.tensor(
+        [[0, 2], [1, 0], [2, 3], [3, 1], [0, 1], [2, 0], [3, 2]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    topk_weights = torch.softmax(
+        torch.randn((num_tokens, topk), dtype=torch.float32, device="cuda", generator=gen), dim=-1
+    )
+
+    cache = hpc.build_mxfp8_k32_moe_routing_cache(topk_ids, num_experts)
+    ref = hpc.fuse_moe_mxfp8_k32_candidate(
+        hidden_q, hidden_scale, gate_w, gate_ws, down_w, down_ws, cache, topk_weights
+    )
+    out = hpc.fuse_moe_mxfp8_k32_bf16_candidate(
+        hidden, gate_w, gate_ws, down_w, down_ws, topk_ids, topk_weights
+    )
+    assert_marlin_calibrated_close(out, ref)
 
 
 @pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])

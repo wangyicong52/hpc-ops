@@ -41,6 +41,11 @@ void gather_mxfp8_k32_inputs_async(void *grouped_x_ptr, void *grouped_scale_ptr,
                                    const void *row_indices_ptr, int total_rows, int k,
                                    int num_scale_k, cudaStream_t stream);
 
+void quantize_scatter_mxfp8_k32_inputs_async(void *grouped_x_ptr, void *grouped_scale_ptr,
+                                             const void *x_ptr, const void *topk_pos_ptr,
+                                             int num_tokens, int num_topk, int k,
+                                             cudaStream_t stream);
+
 }  // namespace group_gemm_cp_async
 }  // namespace hpc
 
