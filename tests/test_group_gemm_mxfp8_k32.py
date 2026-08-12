@@ -9,6 +9,9 @@ import torch
 
 import hpc
 
+MARLIN_CALIBRATED_REL_L2 = 4.22e-2
+MARLIN_CALIBRATED_ONE_MINUS_COSINE = 8.5e-4
+
 
 def make_inputs(num_group: int, n: int, k: int, seqlens_list: list[int], seed: int = 0):
     gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -54,6 +57,18 @@ def ref_group_gemm_mxfp8_k32(x, x_scale, w, w_scale, seqlens, cu):
     return out
 
 
+def assert_marlin_calibrated_close(out, ref):
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(ref).all()
+    out_f = out.float().flatten()
+    ref_f = ref.float().flatten()
+    diff = out_f - ref_f
+    rel_l2 = torch.linalg.vector_norm(diff) / torch.linalg.vector_norm(ref_f)
+    cosine = torch.dot(out_f, ref_f) / (torch.linalg.vector_norm(out_f) * torch.linalg.vector_norm(ref_f))
+    assert rel_l2.item() <= MARLIN_CALIBRATED_REL_L2
+    assert (1.0 - cosine.item()) <= MARLIN_CALIBRATED_ONE_MINUS_COSINE
+
+
 @pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
 def test_group_gemm_mxfp8_k32_correctness(n, k):
     x, xs, w, ws, seqlens, cu = make_inputs(
@@ -67,6 +82,17 @@ def test_group_gemm_mxfp8_k32_correctness(n, k):
     )
     assert torch.isfinite(out).all()
     assert rel.item() < 3e-3
+
+
+@pytest.mark.parametrize("n,k", [(384, 6144), (6144, 192)])
+def test_group_gemm_mxfp8_k32_candidate_marlin_calibrated_tolerance(n, k):
+    x, xs, w, ws, seqlens, cu = make_inputs(
+        num_group=4, n=n, k=k, seqlens_list=[3, 0, 5, 1], seed=17 + n + k
+    )
+    hpc.validate_mxfp8_k32_scale_codes(xs, ws)
+    out = hpc.group_gemm_mxfp8_k32_candidate(x, xs, w, ws, seqlens, cu)
+    ref = ref_group_gemm_mxfp8_k32(x, xs, w, ws, seqlens, cu)
+    assert_marlin_calibrated_close(out, ref)
 
 
 def test_group_gemm_mxfp8_k32_k192_six_scale_groups():

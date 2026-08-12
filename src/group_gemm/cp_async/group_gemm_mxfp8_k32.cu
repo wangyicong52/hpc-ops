@@ -3,6 +3,7 @@
 #include <cuda.h>
 
 #include <cassert>
+#include <cstdint>
 
 #include "cute/tensor.hpp"
 #include "src/group_gemm/cp_async/common.cuh"
@@ -15,6 +16,17 @@
 namespace hpc {
 namespace group_gemm_cp_async {
 namespace kernels {
+
+template <bool kApproxScale>
+__device__ __forceinline__ float scale_and_accumulate(float raw, int exponent, float acc) {
+  if constexpr (kApproxScale) {
+    const uint32_t factor_bits = static_cast<uint32_t>(exponent + 127) << 23;
+    const float factor = __int_as_float(static_cast<int>(factor_bits));
+    return fmaf(raw, factor, acc);
+  } else {
+    return mxfp8::scale_accum_exp(raw, exponent) + acc;
+  }
+}
 
 __device__ __forceinline__ void cp_async_ca_4_zfill(uint8_t *__restrict__ smem_ptr,
                                                     const uint8_t *__restrict__ gmem_ptr,
@@ -92,7 +104,7 @@ __device__ __forceinline__ void load_x_scale_tile(
   }
 }
 
-template <typename Config, int kMinBlocks>
+template <typename Config, int kMinBlocks, bool kApproxScale = false>
 __global__ void __launch_bounds__(128, kMinBlocks)
     group_gemm_mxfp8_k32_kernel(void *Cptr, const void *Aptr, const uint8_t *x_scale_ptr,
                                 const void *Bptr, const uint8_t *weight_scale_ptr,
@@ -271,7 +283,8 @@ __global__ void __launch_bounds__(128, kMinBlocks)
           for (int frag_m = 0; frag_m < kFragM; ++frag_m) {
             const int exponent = static_cast<int>(a_code) + b_exponents[frag_m];
             tDr_mn(frag_m, frag_n) =
-                mxfp8::scale_accum_exp(tCr_scaled_mn(frag_m, frag_n), exponent) + tDr_mn(frag_m, frag_n);
+                scale_and_accumulate<kApproxScale>(
+                    tCr_scaled_mn(frag_m, frag_n), exponent, tDr_mn(frag_m, frag_n));
           }
         }
       };
@@ -358,11 +371,12 @@ struct MXFP8K32LaunchPolicy<32> {
   static constexpr int kMinBlocks = 3;
 };
 
-void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_scale_ptr,
-                                const void *w_ptr, const void *w_scale_ptr,
-                                const void *seqlens_ptr, const void *cu_seqlens_ptr, int m, int n,
-                                int k, int num_group, int num_seq_per_group_avg,
-                                cudaStream_t stream) {
+template <bool kApproxScale>
+void group_gemm_mxfp8_k32_async_impl(void *y_ptr, const void *x_ptr, const void *x_scale_ptr,
+                                     const void *w_ptr, const void *w_scale_ptr,
+                                     const void *seqlens_ptr, const void *cu_seqlens_ptr, int m,
+                                     int n, int k, int num_group, int num_seq_per_group_avg,
+                                     cudaStream_t stream) {
   using namespace cute;  // NOLINT
   using Tin = cute::float_e4m3_t;
   using Tout = cute::bfloat16_t;
@@ -383,7 +397,7 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
     using GemmConfig =
         config::MXFP8K32GemmConfig<Tin, Tout, kTileM, kTileN, kTileK, kStage>;
     const int shm_size = GemmConfig::kShmSize + num_group * sizeof(int);
-    auto kernel = kernels::group_gemm_mxfp8_k32_kernel<GemmConfig, kMinBlocks>;
+    auto kernel = kernels::group_gemm_mxfp8_k32_kernel<GemmConfig, kMinBlocks, kApproxScale>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     constexpr int kGridMul = grid_multiplier(kTileM);
     kernel<<<get_sm_count() * kGridMul, 128, shm_size, stream>>>(
@@ -417,6 +431,27 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
   } else {
     dispatch_m(Int<64>{}, Int<3>{});
   }
+}
+
+void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_scale_ptr,
+                                const void *w_ptr, const void *w_scale_ptr,
+                                const void *seqlens_ptr, const void *cu_seqlens_ptr, int m, int n,
+                                int k, int num_group, int num_seq_per_group_avg,
+                                cudaStream_t stream) {
+  group_gemm_mxfp8_k32_async_impl<false>(
+      y_ptr, x_ptr, x_scale_ptr, w_ptr, w_scale_ptr, seqlens_ptr, cu_seqlens_ptr, m, n, k,
+      num_group, num_seq_per_group_avg, stream);
+}
+
+void group_gemm_mxfp8_k32_candidate_async(void *y_ptr, const void *x_ptr,
+                                          const void *x_scale_ptr, const void *w_ptr,
+                                          const void *w_scale_ptr, const void *seqlens_ptr,
+                                          const void *cu_seqlens_ptr, int m, int n, int k,
+                                          int num_group, int num_seq_per_group_avg,
+                                          cudaStream_t stream) {
+  group_gemm_mxfp8_k32_async_impl<true>(
+      y_ptr, x_ptr, x_scale_ptr, w_ptr, w_scale_ptr, seqlens_ptr, cu_seqlens_ptr, m, n, k,
+      num_group, num_seq_per_group_avg, stream);
 }
 
 }  // namespace group_gemm_cp_async

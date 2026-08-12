@@ -143,10 +143,10 @@ torch::Tensor group_gemm_fp8_scatter_entry(
   return y;
 }
 
-torch::Tensor group_gemm_mxfp8_k32_entry(
+torch::Tensor group_gemm_mxfp8_k32_entry_impl(
     const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &weight,
     const torch::Tensor &weight_scale, const torch::Tensor &seqlens,
-    const torch::Tensor &cu_seqlens, std::optional<torch::Tensor> output) {
+    const torch::Tensor &cu_seqlens, std::optional<torch::Tensor> output, bool approximate) {
   TORCH_CHECK(x.is_cuda() && x_scale.is_cuda() && weight.is_cuda() && weight_scale.is_cuda(),
               "x, x_scale, weight, and weight_scale must be CUDA tensors");
   TORCH_CHECK(seqlens.is_cuda() && cu_seqlens.is_cuda(),
@@ -212,11 +212,34 @@ torch::Tensor group_gemm_mxfp8_k32_entry(
   }
 
   int num_seq_per_group_avg = (num_group > 0) ? (total_tokens / num_group) : 0;
-  group_gemm_mxfp8_k32_async(
-      y.mutable_data_ptr(), x.const_data_ptr(), x_scale.const_data_ptr(), weight.const_data_ptr(),
-      weight_scale.const_data_ptr(), seqlens.const_data_ptr(), cu_seqlens.const_data_ptr(),
-      total_tokens, n, k, num_group, num_seq_per_group_avg, stream);
+  if (approximate) {
+    group_gemm_mxfp8_k32_candidate_async(
+        y.mutable_data_ptr(), x.const_data_ptr(), x_scale.const_data_ptr(), weight.const_data_ptr(),
+        weight_scale.const_data_ptr(), seqlens.const_data_ptr(), cu_seqlens.const_data_ptr(),
+        total_tokens, n, k, num_group, num_seq_per_group_avg, stream);
+  } else {
+    group_gemm_mxfp8_k32_async(
+        y.mutable_data_ptr(), x.const_data_ptr(), x_scale.const_data_ptr(), weight.const_data_ptr(),
+        weight_scale.const_data_ptr(), seqlens.const_data_ptr(), cu_seqlens.const_data_ptr(),
+        total_tokens, n, k, num_group, num_seq_per_group_avg, stream);
+  }
   return y;
+}
+
+torch::Tensor group_gemm_mxfp8_k32_entry(
+    const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &weight,
+    const torch::Tensor &weight_scale, const torch::Tensor &seqlens,
+    const torch::Tensor &cu_seqlens, std::optional<torch::Tensor> output) {
+  return group_gemm_mxfp8_k32_entry_impl(x, x_scale, weight, weight_scale, seqlens, cu_seqlens,
+                                         output, /*approximate=*/false);
+}
+
+torch::Tensor group_gemm_mxfp8_k32_candidate_entry(
+    const torch::Tensor &x, const torch::Tensor &x_scale, const torch::Tensor &weight,
+    const torch::Tensor &weight_scale, const torch::Tensor &seqlens,
+    const torch::Tensor &cu_seqlens, std::optional<torch::Tensor> output) {
+  return group_gemm_mxfp8_k32_entry_impl(x, x_scale, weight, weight_scale, seqlens, cu_seqlens,
+                                         output, /*approximate=*/true);
 }
 
 }  // namespace group_gemm_cp_async
@@ -243,4 +266,10 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "Tensor seqlens, Tensor cu_seqlens, Tensor? output=None) -> (Tensor)");
   m.impl("group_gemm_mxfp8_k32", torch::kCUDA,
          &hpc::group_gemm_cp_async::group_gemm_mxfp8_k32_entry);
+
+  m.def(
+      "group_gemm_mxfp8_k32_candidate(Tensor x, Tensor x_scale, Tensor weight, Tensor "
+      "weight_scale, Tensor seqlens, Tensor cu_seqlens, Tensor? output=None) -> (Tensor)");
+  m.impl("group_gemm_mxfp8_k32_candidate", torch::kCUDA,
+         &hpc::group_gemm_cp_async::group_gemm_mxfp8_k32_candidate_entry);
 }

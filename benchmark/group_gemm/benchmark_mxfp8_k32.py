@@ -17,6 +17,16 @@ import hpc
 FP8 = torch.float8_e4m3fn
 
 
+def group_gemm_mxfp8_k32_op(op, x, x_scale, weight, weight_scale, seqlens, cu, output):
+    if op == "exact":
+        return hpc.group_gemm_mxfp8_k32(x, x_scale, weight, weight_scale, seqlens, cu, output=output)
+    if op == "candidate":
+        return hpc.group_gemm_mxfp8_k32_candidate(
+            x, x_scale, weight, weight_scale, seqlens, cu, output=output
+        )
+    raise ValueError(op)
+
+
 def quant_mxfp8_k32(x: torch.Tensor):
     m, k = x.shape
     groups = k // 32
@@ -170,6 +180,7 @@ def main():
     p.add_argument("--intermediate", type=int, default=192)
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--iters", type=int, default=100)
+    p.add_argument("--op", choices=["exact", "candidate"], default="exact")
     p.add_argument("--jsonl", required=True)
     args = p.parse_args()
 
@@ -197,10 +208,10 @@ def main():
                 down_out = torch.empty((down_x.shape[0], args.hidden), dtype=torch.bfloat16, device="cuda")
 
                 def gate_step():
-                    hpc.group_gemm_mxfp8_k32(gate_x, gate_s, w13, s13, seqlens, cu, output=gate_out)
+                    group_gemm_mxfp8_k32_op(args.op, gate_x, gate_s, w13, s13, seqlens, cu, gate_out)
 
                 def down_step():
-                    hpc.group_gemm_mxfp8_k32(down_x, down_s, w2, s2, seqlens, cu, output=down_out)
+                    group_gemm_mxfp8_k32_op(args.op, down_x, down_s, w2, s2, seqlens, cu, down_out)
 
                 iters = max(20, min(args.iters, 120000 // max(m, 1)))
                 gate_samples = time_graph(gate_step, args.warmup, iters)
@@ -214,6 +225,7 @@ def main():
                     "gate_median_us": gate_med,
                     "down_median_us": down_med,
                     "gate_down_median_us": gate_med + down_med,
+                    "op": args.op,
                     "gate_p10_us": sorted(gate_samples)[int(0.1 * (len(gate_samples) - 1))],
                     "gate_p90_us": sorted(gate_samples)[int(0.9 * (len(gate_samples) - 1))],
                     "down_p10_us": sorted(down_samples)[int(0.1 * (len(down_samples) - 1))],

@@ -29,6 +29,13 @@ void group_gemm_mxfp8_k32_async(void *y_ptr, const void *x_ptr, const void *x_sc
                                 int k, int num_group, int num_seq_per_group_avg,
                                 cudaStream_t stream);
 
+void group_gemm_mxfp8_k32_candidate_async(void *y_ptr, const void *x_ptr,
+                                          const void *x_scale_ptr, const void *w_ptr,
+                                          const void *w_scale_ptr, const void *seqlens_ptr,
+                                          const void *cu_seqlens_ptr, int m, int n, int k,
+                                          int num_group, int num_seq_per_group_avg,
+                                          cudaStream_t stream);
+
 }  // namespace group_gemm_cp_async
 }  // namespace hpc
 
